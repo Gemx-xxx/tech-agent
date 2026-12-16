@@ -1,6 +1,6 @@
 # 知路 Agent 教育辅导平台 (`teech-agent`)
 
-面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + MCP + Redis + Milvus 2.5+ + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「意图识别与参数提取 → Milvus 原生混合检索分层 RAG → 多 Agent 协同编排 → 三层学情记忆 → 动态 Skills 插件 → 监控与 LLM-as-Judge 评测」完整工程闭环。
+面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + LangGraph + MCP + Redis + Milvus 2.5+ + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「记忆入口读 → 三路融合意图识别 → Milvus 混合检索分层 RAG → LangGraph 7 大专职 Agent 并行编排 & interrupt 人工审批 → ResponseComposer 融合 → 记忆出口写 → 监控与 LLM-as-Judge 评测」完整工程闭环。
 
 ## 核心架构与技术亮点
 
@@ -18,15 +18,16 @@
    - **Dense (HNSW/COSINE) + Sparse (BM25) + 原生 RRF 融合 + LLM 重排**：利用 Milvus 2.5+ 内置中文分词器与 BM25 Function 自动生成稀疏向量，与 `bge-m3` 稠密向量通过原生 `RRFRanker(k=60)` 融合后再由 LLM Rerank 精排。
    - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
-4. **7 大教育专职 Agent 与多 Agent 并行协同** (`agents/agent_orchestrator.py`, `agents/tools.py`)
+4. **LangGraph 多 Agent 状态图编排 & 7 大教育专职 Agent 并行协同** (`agents/agent_orchestrator.py`, `agents/graph/`, `agents/tools.py`, `core/langchain_llm.py`)
+   - **局部替换、复用核心 Service**：编排层升级为 LangGraph `StateGraph`（`memory_read → intent → (clarification | rag → router → [human_approval(interrupt)] → 7 大专职 Agent Send 并行扇出 → composer) → memory_write`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
    - `GeneralAgent`：通用学习导诊与学情分流（`inspect_request_context`, `suggest_learning_fields`）
    - `KnowledgeQAAgent`：知识点答疑专家（`lookup_concept_card`, `build_concept_comparison`）
    - `HomeworkTutorAgent`：苏格拉底式作业辅导导师（`decompose_homework_problem`, `diagnose_student_mistake`）
    - `StudyPlanAgent`：个性化学习计划规划师（`generate_study_schedule`, `calculate_review_intervals`）
    - `ExamConsultAgent`：考试大纲与备考顾问（`query_exam_blueprint`, `estimate_prep_roadmap`）
    - `CourseRecommendAgent`：课程匹配与路径规划顾问（`match_courses`, `build_learning_path`）
-   - `EscalationAgent`：人工教研/班主任非 LLM 确定性交接节点（`create_handoff_summary`）
-   - 所有 Agent 共享分层 RAG 工具 `search_knowledge_base`，严格隔离工具白名单并做 JSON Schema 校验；复合提问（如“讲知识点 + 定学习计划”）自动触发多 Agent 并行协作并由 `ResponseComposer` 统一汇总。
+   - `EscalationAgent`：人工教研/班主任非 LLM 确定性交接节点（`create_handoff_summary`），支持 LangGraph `interrupt()` 人工审批暂停与 `Command(resume=...)` 批准/驳回重定向恢复。
+   - 每个专职 Agent 内置独立的 LangGraph `agent_model ⇄ ToolNode` 子图与严格白名单 JSON Schema 守卫；支持 `LANGGRAPH_LLM_PROVIDER=auto|anthropic|openai` 一键适配 DeepSeek Anthropic 兼容协议与 OpenAI `/v1` 协议，并附带最小验证脚本 `scripts/test_deepseek_langgraph.py`。
 
 5. **三层学情记忆架构** (`memory/conversation_memory.py`)
    - **工作记忆与会话摘要（Redis）** + **情景记忆（Milvus `zhilu_episodic_memory`，以 `user_id` 为 Partition Key + HNSW/COSINE）** + **学生学情画像（Redis 持久化 KV + 用户级 `asyncio.Lock` 并发防覆盖）**，自动提炼年级、目标考试、薄弱知识点、已掌握主题和每日可用时长。
@@ -38,12 +39,15 @@
 ## 项目结构
 
 ```text
-api/main.py                     FastAPI 入口、意图门控分层 RAG 与 REST API
-agents/agent_orchestrator.py    7 大教育专职 Agent、三层路由、并行协作与 ResponseComposer
+api/main.py                     FastAPI 入口、LangGraph 流式/恢复接口与 REST API
+agents/agent_orchestrator.py    7 大教育专职 Agent、三层路由与 LangGraph 编排门面
+agents/graph/                   LangGraph 状态定义、ToolNode 子图、核心节点与 StateGraph 拓扑构建器
 agents/tools.py                 14 个教育领域专职工具 + 共享分层 RAG 工具
 core/embedding.py               统一中文 Embedding 向量化服务（OpenAI 兼容 API + 离线归一化兜底）
 core/intent_recognizer.py       三路融合意图识别 + 教育结构化实体提取
+core/langchain_llm.py           LangChain ChatAnthropic / ChatOpenAI 协议适配工厂（适配 DeepSeek 双协议）
 core/skill_loader.py            动态 Skills 插件热加载引擎
+scripts/test_deepseek_langgraph.py DeepSeek + LangGraph bind_tools & 流式兼容最小验证 Demo
 mcp/knowledge_base.py           Milvus 2.5+ 强 Schema 分层知识库 + Dense/BM25 原生混合检索 (RRF)
 mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
 memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 情景向量记忆 / 并发安全学情画像）
@@ -92,7 +96,10 @@ python -m pytest -v
 
 | 接口 | 说明 |
 |---|---|
-| `POST /chat` | 教育辅导主对话接口（三层记忆 + 意图识别 + 门控分层 RAG + 多 Agent 协同） |
+| `POST /chat` | 教育辅导主对话接口（LangGraph 全链路：记忆读 → 意图 → 分层 RAG → 多 Agent 并行 → 融合 → 记忆写） |
+| `POST /chat/resume` | 恢复被 LangGraph `human_approval(interrupt)` 暂停的人工升级审批检查点 |
+| `POST /chat/stream` | SSE 流式输出 LangGraph 各节点执行进度与最终辅导回复 |
+| `GET /graph/mermaid` | 导出当前编译态 LangGraph 状态图的节点清单与 Mermaid 拓扑图 |
 | `POST /search` | 查询改写 + 分层多路混合召回 + LLM 重排检索接口（支持 `layer` / `subject`） |
 | `POST /knowledge/add` | 批量导入分层教育文档（`textbook` / `homework_bank` / `exam_guide` / `course_catalog`） |
 | `GET /knowledge/stats` | 查看各知识层文档片段统计 |

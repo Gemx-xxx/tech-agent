@@ -1,7 +1,11 @@
 # 知路教育辅导平台依赖清单
 
-# ── AI / LLM ──────────────────────────────────────────────────────────────────
+# ── AI / LLM & LangGraph 编排 ─────────────────────────────────────────────────
 anthropic==0.40.0          # LLM 调用（兼容 Claude / DeepSeek Anthropic 协议）
+langgraph==1.0.1           # 多 Agent 状态图编排、并行 Send 扇出、interrupt 人工审批与 Checkpointer
+langchain-core==0.3.86     # LangChain 消息、StructuredTool 与 Runnable 抽象
+langchain-anthropic==0.3.0 # ChatAnthropic 协议适配（兼容 DeepSeek Anthropic 接口）
+langchain-openai==0.3.35   # ChatOpenAI 协议适配（可选切换 DeepSeek OpenAI /v1 协议）
 
 # ── Web 框架 ──────────────────────────────────────────────────────────────────
 fastapi==0.115.5
