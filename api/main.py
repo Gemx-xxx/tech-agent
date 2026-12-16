@@ -1,16 +1,19 @@
 """
 知路 Agent 教育辅导平台 — FastAPI 入口
 
-核心主链路：
-  记忆读取（工作记忆 + 历史摘要 + 学生学情画像）
-    → 三路融合意图识别与教育参数提取
-    → 意图门控分层 RAG（Query Rewrite + 多路混合召回 + LLM Rerank + 熔断/Fallback）
-    → 7 大教育专职 Agent 路由与并行协同编排 + 动态 Skills 注入
-    → 写回分层记忆 & 异步更新学情画像
+核心主链路（由 LangGraph StateGraph 统一编排，复用全部既有核心 Service）：
+  memory_read（工作记忆 + 历史摘要 + 学生学情画像）
+    → intent（三路融合意图识别与教育参数提取）
+    → rag（意图门控分层 RAG：Query Rewrite + Milvus 2.5 混合召回 + LLM Rerank + 熔断/Fallback）
+    → router（三层路由 + Monitor 性能降权 + 复合协作检测）
+    → 7 大教育专职 Agent 并行 Send 扇出（内置 ToolNode 子图 + 动态 Skills 注入） / human_approval(interrupt)
+    → composer（多 Agent 融合汇总）
+    → memory_write（写回分层记忆 & 异步更新学情画像）
     → Prometheus / Monitor 在线监控与路由降权闭环
     → LLM-as-Judge 120 条教育评测集回归闭环
 """
 import asyncio
+import json
 import logging
 import os
 import pathlib
@@ -27,8 +30,15 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
+
+from agents.graph.nodes import (
+    build_knowledge_context as _graph_build_knowledge_context,
+    preferred_knowledge_layer as _preferred_knowledge_layer,
+    should_use_knowledge as _should_use_knowledge,
+)
 
 load_dotenv()
 
@@ -174,7 +184,8 @@ async def lifespan(app: FastAPI):
         fallback=knowledge_fallback,
     ))
     if _orchestrator is not None:
-        _orchestrator.set_shared_tools(build_shared_rag_tools(_tool_manager))
+        _orchestrator.set_memory_manager(_memory)
+        _orchestrator.set_rag_tool_manager(_tool_manager)
 
     prom_port = int(os.getenv("PROMETHEUS_PORT", "0")) or None
     _monitor = PerformanceMonitor(
@@ -226,6 +237,15 @@ class ChatRequest(BaseModel):
     message: str
     user_id: str = "student_01"
     conv_id: Optional[str] = None
+    require_human_approval: bool = False
+    thread_id: Optional[str] = None
+
+
+class ChatResumeRequest(BaseModel):
+    thread_id: str
+    approved: bool = True
+    note: str = ""
+    redirect_agent: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -248,6 +268,10 @@ class ChatResponse(BaseModel):
     entities:             Dict[str, List[str]] = Field(default_factory=dict)
     intent_confidence:    float = 0.0
     intent_source_scores: Dict[str, float] = Field(default_factory=dict)
+    graph_trace:          List[str] = Field(default_factory=list)
+    interrupted:          bool = False
+    interrupt_payload:    Optional[Dict[str, Any]] = None
+    thread_id:            str = ""
 
 
 class ToolTraceResponse(BaseModel):
@@ -265,7 +289,24 @@ class RecentToolTracesResponse(BaseModel):
 async def health():
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
-    return {"status": "ok", "platform": "知路 Agent 教育辅导平台", "agents": _orchestrator.get_stats()}
+    return {
+        "status": "ok",
+        "platform": "知路 Agent 教育辅导平台",
+        "orchestration": "langgraph",
+        "agents": _orchestrator.get_stats(),
+    }
+
+
+@app.get("/graph/mermaid", tags=["LangGraph"])
+async def graph_mermaid():
+    """导出当前 LangGraph 多 Agent 编排状态图拓扑（Mermaid 格式）。"""
+    if _orchestrator is None:
+        raise HTTPException(503, "服务未就绪")
+    return {
+        "engine": "langgraph",
+        "nodes": _orchestrator.get_graph_nodes(),
+        "mermaid": _orchestrator.get_graph_mermaid(),
+    }
 
 
 @app.get("/skills", tags=["Skills"])
@@ -285,62 +326,13 @@ async def reload_skills():
     return _skill_manager.summary()
 
 
-@app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
-    """
-    教育辅导主对话接口：
-      三层记忆读取 → 意图识别与教育实体提取 → 意图门控分层 RAG → 多 Agent 协同编排 → 写回记忆与学情画像
-    """
-    if _orchestrator is None or _memory is None:
-        raise HTTPException(503, "服务未就绪")
-
-    from agents.agent_orchestrator import Request as OrcReq
-    from memory.conversation_memory import MsgRole
-
-    conv_id = req.conv_id or str(uuid.uuid4())
-
-    mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
-    history = [
-        {"role": m.role.value, "content": m.content}
-        for m in mem_ctx.recent_messages[-5:]
-    ] if mem_ctx.recent_messages else None
-
-    intent_result = await _orchestrator.recognize_intent(req.message, history=history)
-    preferred_layer = _preferred_knowledge_layer(intent_result.intent)
-    primary_subject = (intent_result.entities.get("subject") or [None])[0]
-    kb_context, kb_used = await _build_knowledge_context(
-        req.message,
-        intent=intent_result.intent,
-        layer=preferred_layer,
-        subject=primary_subject,
-    )
-    full_context = "\n\n".join(part for part in (mem_ctx.to_prompt_text(), kb_context) if part)
-
-    orch_req = OrcReq(
-        message=req.message,
-        user_id=req.user_id,
-        conv_id=conv_id,
-        context=full_context,
-        history=history,
-        entities=intent_result.entities,
-        intent=intent_result.intent,
-        intent_group=intent_result.intent_group,
-        urgency=intent_result.urgency,
-        intent_confidence=intent_result.confidence,
-    )
-
-    result = await _orchestrator.run(orch_req)
-
-    await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
-    await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, result.response)
-    asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
-
+def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
     return ChatResponse(
         conv_id=conv_id,
         request_id=result.request_id,
         response=result.response,
         intent=result.intent.value if result.intent else "other",
-        intent_group=intent_result.intent_group,
+        intent_group=result.intent_group or "other",
         agent_type=result.agent_type.value,
         agent_types=[agent_type.value for agent_type in result.agent_types],
         primary_agent=result.primary_agent.value if result.primary_agent else result.agent_type.value,
@@ -350,12 +342,87 @@ async def chat(req: ChatRequest):
         routing_confidence=result.routing_confidence,
         escalated=result.escalated,
         latency_ms=round(result.latency_ms, 1),
-        knowledge_used=kb_used or ("search_knowledge_base" in result.tools_used),
-        knowledge_layer=preferred_layer if kb_used else None,
-        entities=intent_result.entities,
-        intent_confidence=round(intent_result.confidence, 4),
-        intent_source_scores=intent_result.source_scores,
+        knowledge_used=result.knowledge_used or ("search_knowledge_base" in result.tools_used),
+        knowledge_layer=result.knowledge_layer,
+        entities=result.entities,
+        intent_confidence=round(result.intent_confidence, 4),
+        intent_source_scores=result.intent_source_scores,
+        graph_trace=result.graph_trace,
+        interrupted=result.interrupted,
+        interrupt_payload=result.interrupt_payload,
+        thread_id=result.thread_id,
     )
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(req: ChatRequest):
+    """
+    教育辅导主对话接口（LangGraph 全链路状态图）：
+      memory_read → intent → rag → router → 7 大专职 Agent / human_approval(interrupt) → composer → memory_write
+    """
+    if _orchestrator is None or _memory is None:
+        raise HTTPException(503, "服务未就绪")
+
+    from agents.agent_orchestrator import Request as OrcReq
+
+    conv_id = req.conv_id or str(uuid.uuid4())
+    orch_req = OrcReq(
+        message=req.message,
+        user_id=req.user_id,
+        conv_id=conv_id,
+        require_human_approval=req.require_human_approval,
+        thread_id=req.thread_id,
+    )
+
+    result = await _orchestrator.run(orch_req, use_memory=True, use_rag=True)
+    return _result_to_chat_response(conv_id, result)
+
+
+@app.post("/chat/resume", response_model=ChatResponse, tags=["LangGraph"])
+async def chat_resume(body: ChatResumeRequest):
+    """恢复被 LangGraph human_approval(interrupt) 暂停的人工升级审批检查点。"""
+    if _orchestrator is None:
+        raise HTTPException(503, "服务未就绪")
+
+    decision: Dict[str, Any] = {
+        "approved": body.approved,
+        "note": body.note,
+    }
+    if body.redirect_agent:
+        decision["redirect_agent"] = body.redirect_agent
+
+    result = await _orchestrator.resume(body.thread_id, decision)
+    conv_id = body.thread_id.split(":", 1)[0] if ":" in body.thread_id else body.thread_id
+    return _result_to_chat_response(conv_id, result)
+
+
+@app.post("/chat/stream", tags=["LangGraph"])
+async def chat_stream(req: ChatRequest):
+    """基于 LangGraph astream(updates) 的 SSE 节点进度与最终回复流式接口。"""
+    if _orchestrator is None or _memory is None:
+        raise HTTPException(503, "服务未就绪")
+
+    from agents.agent_orchestrator import Request as OrcReq
+
+    conv_id = req.conv_id or str(uuid.uuid4())
+    orch_req = OrcReq(
+        message=req.message,
+        user_id=req.user_id,
+        conv_id=conv_id,
+        require_human_approval=req.require_human_approval,
+        thread_id=req.thread_id,
+    )
+
+    async def event_generator():
+        async for evt in _orchestrator.astream_events(orch_req, use_memory=True, use_rag=True):
+            if evt.get("event") == "final":
+                chat_resp = _result_to_chat_response(conv_id, evt["result"])
+                payload = {"event": "final", "data": chat_resp.model_dump()}
+            else:
+                payload = evt
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 async def _build_knowledge_context(
@@ -365,92 +432,15 @@ async def _build_knowledge_context(
     subject: Optional[str] = None,
     top_k: int = 3,
 ) -> tuple[str, bool]:
-    """意图门控分层 RAG：复用查询改写、多路召回、LLM 重排与熔断降级。"""
-    if _tool_manager is None:
-        return "", False
-    if not _should_use_knowledge(message, intent=intent):
-        return "", False
-    try:
-        result = await _tool_manager.search_with_rewrite(
-            "knowledge_search",
-            message,
-            top_k=top_k,
-            layer=layer,
-            subject=subject,
-        )
-        if not result.success or not isinstance(result.data, list) or not result.data:
-            return "", False
-
-        parts = [f"[分层知识库检索结果 | layer={layer or 'all'}]"]
-        used = False
-        for i, item in enumerate(result.data[:top_k], start=1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title", "未命名教材片段"))
-            content = str(item.get("content", "")).strip()
-            item_layer = str(item.get("layer", layer or "textbook"))
-            score = item.get("score", "")
-            if not content:
-                continue
-            used = True
-            parts.append(f"{i}. [{item_layer}] 标题: {title}\n   相关度: {score}\n   内容: {content[:600]}")
-
-        if not used:
-            return "", False
-        parts.append("请优先依据以上分层知识库内容进行教学解答；若知识库未覆盖细节，再结合严谨学科知识补充说明。")
-        return "\n".join(parts), True
-    except Exception as ex:
-        logger.warning(f"构建分层知识库上下文失败: {ex}")
-        return "", False
-
-
-def _preferred_knowledge_layer(intent=None) -> Optional[str]:
-    """按教育意图映射到优先检索的分层知识库。"""
-    intent_value = getattr(intent, "value", intent)
-    mapping = {
-        "knowledge_qa":       "textbook",
-        "concept_explain":    "textbook",
-        "formula_derivation": "textbook",
-        "homework_tutor":     "homework_bank",
-        "problem_solving":    "homework_bank",
-        "error_diagnosis":    "homework_bank",
-        "study_plan":         "exam_guide",
-        "schedule_planning":  "exam_guide",
-        "weakness_review":    "homework_bank",
-        "exam_consult":       "exam_guide",
-        "exam_syllabus":      "exam_guide",
-        "exam_strategy":      "exam_guide",
-        "course_recommend":   "course_catalog",
-        "course_matching":    "course_catalog",
-        "learning_path":      "course_catalog",
-    }
-    return mapping.get(intent_value)
-
-
-def _should_use_knowledge(message: str, intent=None) -> bool:
-    """意图门控 RAG：跳过纯寒暄/致谢/人工转接，仅对有效教育请求触发知识库检索。"""
-    msg = (message or "").strip().lower()
-    if not msg:
-        return False
-    intent_value = getattr(intent, "value", intent)
-    if intent_value in {"greeting", "feedback", "escalation", "human_handoff", "other"}:
-        return False
-    if intent_value in {
-        "knowledge_qa", "concept_explain", "formula_derivation",
-        "homework_tutor", "problem_solving", "error_diagnosis",
-        "study_plan", "schedule_planning", "weakness_review",
-        "exam_consult", "exam_syllabus", "exam_strategy",
-        "course_recommend", "course_matching", "learning_path",
-    }:
-        return True
-    greetings = {"你好", "您好", "嗨", "hi", "hello", "hey", "早上好", "晚上好", "老师好"}
-    if msg in greetings:
-        return False
-    edu_keywords = [
-        "知识点", "概念", "公式", "推导", "导数", "积分", "动态规划", "tcp", "虚拟内存",
-        "作业", "这道题", "错题", "计划", "复习", "考纲", "考研", "高考", "六级", "408", "课程", "选课",
-    ]
-    return len(msg) >= 6 or any(kw in msg for kw in edu_keywords)
+    """意图门控分层 RAG（委托给 agents.graph.nodes.build_knowledge_context）。"""
+    return await _graph_build_knowledge_context(
+        tool_manager=_tool_manager,
+        message=message,
+        intent=intent,
+        layer=layer,
+        subject=subject,
+        top_k=top_k,
+    )
 
 
 @app.get("/monitor")
@@ -711,6 +701,7 @@ async def _cli():
         base_url=cfg.get("base_url"),
         model=cfg["model"],
     )
+    orch.set_memory_manager(mem)
 
     user_id, conv_id = "cli_student", str(uuid.uuid4())
 
@@ -724,16 +715,8 @@ async def _cli():
             print("祝学习进步，再见！")
             break
 
-        ctx = await mem.get_context(user_id, conv_id, query=msg)
-        history = [
-            {"role": m.role.value, "content": m.content}
-            for m in ctx.recent_messages[-5:]
-        ] if ctx.recent_messages else None
-        req = Request(message=msg, user_id=user_id, conv_id=conv_id, context=ctx.to_prompt_text(), history=history)
-        result = await orch.run(req)
-
-        await mem.add_message(user_id, conv_id, MsgRole.USER, msg)
-        await mem.add_message(user_id, conv_id, MsgRole.ASSISTANT, result.response)
+        req = Request(message=msg, user_id=user_id, conv_id=conv_id)
+        result = await orch.run(req, use_memory=True, use_rag=False)
 
         print(f"\n知路 [{result.agent_type.value}]: {result.response}\n")
 

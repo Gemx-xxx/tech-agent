@@ -1,22 +1,26 @@
 """
-知路教育辅导平台 —— 多 Agent 协同编排与三层路由
+知路教育辅导平台 —— 基于 LangGraph 的多 Agent 协同编排与三层路由
 
-核心架构（7 大专职 Agent）：
+架构策略（局部替换编排层，复用既有核心 Service）：
+  - 编排引擎：LangGraph StateGraph + Send() 并行扇出 + ToolNode + interrupt() 人工审批 + MemorySaver
+  - 保留复用：
+      * core/intent_recognizer.py    → 封装为 intent 节点
+      * mcp/tool_manager.py & kb     → 封装为 rag 节点 + 共享 search_knowledge_base 工具
+      * memory/conversation_memory   → 封装为 memory_read / memory_write 入口出口节点
+      * monitor/ & evaluation/       → 原样保留，通过 get_stats / update_routing_penalties 闭环
+
+7 大专职教育 Agent（均为 LangGraph 独立命名节点，内置 Agent ⇄ ToolNode 子图）：
   1. GeneralAgent          通用学习导诊与学情分流
   2. KnowledgeQAAgent      知识点答疑专家（概念讲解、公式推导、对比辨析）
   3. HomeworkTutorAgent    作业辅导导师（苏格拉底分步启发、错因诊断）
   4. StudyPlanAgent        学习计划规划师（阶段日程、艾宾浩斯复盘）
   5. ExamConsultAgent      考试咨询顾问（考纲分值、高频考点、冲刺策略）
   6. CourseRecommendAgent  课程推荐顾问（按基础选课、四阶段进阶路径）
-  7. EscalationAgent       人工教研/班主任升级节点（非 LLM 确定性交接）
-
-路由与治理：
-  - 三层路由：意图映射 + 领域打分 + Monitor 性能降权（routing_score）+ GeneralAgent 降级
-  - 复合请求并行协作：如“知识点答疑 + 学习计划”、“考纲咨询 + 课程推荐”自动并行执行并由 ResponseComposer 融合
-  - 严格工具白名单隔离 + JSON Schema 参数校验 + 全链路 Tool Trace 记录
+  7. EscalationAgent       人工教研/班主任升级节点（非 LLM 确定性交接 + 可选 interrupt 人工审批）
 """
+from __future__ import annotations
+
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -26,10 +30,16 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from anthropic import AsyncAnthropic
+from langchain_core.messages import HumanMessage
+from langgraph.types import Command
 
+from agents.graph.agent_subgraph import run_agent_tool_subgraph
+from agents.graph.builder import build_zhilu_graph
+from agents.graph.nodes import parse_intent
+from agents.graph.tools_adapter import validate_tool_input
 from agents.tools import (
     AgentToolSpec,
     build_shared_rag_tools,
@@ -42,6 +52,7 @@ from agents.tools import (
     study_plan_tools,
 )
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
+from core.langchain_llm import build_chat_model, extract_langchain_text, resolve_llm_config
 from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
@@ -89,6 +100,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
 @dataclass
 class AgentStats:
     """Agent 运行时统计，供 Monitor 和路由决策使用。"""
@@ -125,34 +143,47 @@ class AgentResponse:
 
 @dataclass
 class Request:
-    message:           str
-    user_id:           str
-    conv_id:           str
-    context:           str = ""
-    history:           Optional[List[Dict[str, str]]] = None
-    entities:          Dict[str, List[str]] = field(default_factory=dict)
-    intent:            Optional[IntentCategory] = None
-    intent_group:      Optional[str] = None
-    urgency:           Optional[UrgencyLevel] = None
-    intent_confidence: float = 1.0
-    request_id:        str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    message:                str
+    user_id:                str
+    conv_id:                str
+    context:                str = ""
+    history:                Optional[List[Dict[str, str]]] = None
+    entities:               Dict[str, List[str]] = field(default_factory=dict)
+    intent:                 Optional[IntentCategory] = None
+    intent_group:           Optional[str] = None
+    urgency:                Optional[UrgencyLevel] = None
+    intent_confidence:      float = 1.0
+    request_id:             str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    require_human_approval: bool = False
+    thread_id:              Optional[str] = None
 
 
 @dataclass
 class OrchestratorResult:
-    request_id:         str
-    response:           str
-    agent_type:         AgentType
-    intent:             Optional[IntentCategory]
-    escalated:          bool  = False
-    latency_ms:         float = 0.0
-    agent_types:        List[AgentType] = field(default_factory=list)
-    primary_agent:      Optional[AgentType] = None
-    supporting_agents:  List[AgentType] = field(default_factory=list)
-    tools_used:         List[str] = field(default_factory=list)
-    tool_traces:        List[Dict[str, Any]] = field(default_factory=list)
-    routing_reason:     str = ""
-    routing_confidence: float = 0.0
+    request_id:           str
+    response:             str
+    agent_type:           AgentType
+    intent:               Optional[IntentCategory]
+    escalated:            bool  = False
+    latency_ms:           float = 0.0
+    agent_types:          List[AgentType] = field(default_factory=list)
+    primary_agent:        Optional[AgentType] = None
+    supporting_agents:    List[AgentType] = field(default_factory=list)
+    tools_used:           List[str] = field(default_factory=list)
+    tool_traces:          List[Dict[str, Any]] = field(default_factory=list)
+    routing_reason:       str = ""
+    routing_confidence:   float = 0.0
+    # LangGraph 扩展元信息（均带安全默认值，保持完全向后兼容）
+    graph_trace:          List[str] = field(default_factory=list)
+    knowledge_used:       bool = False
+    knowledge_layer:      Optional[str] = None
+    intent_group:         str = "other"
+    intent_confidence:    float = 0.0
+    intent_source_scores: Dict[str, float] = field(default_factory=dict)
+    entities:             Dict[str, List[str]] = field(default_factory=dict)
+    interrupted:          bool = False
+    interrupt_payload:    Optional[Dict[str, Any]] = None
+    thread_id:            str = ""
 
 
 @dataclass
@@ -172,10 +203,10 @@ class RoutingDecision:
         return bool(self.supporting_agents)
 
 
-# ── 基础 Agent ────────────────────────────────────────────────────────────────
+# ── 基础 Agent（内部由 LangGraph Agent ⇄ ToolNode 子图驱动）───────────────────
 
 class BaseAgent:
-    """所有教育 Agent 的基类，封装 LLM 调用、角色契约、动态 Skill 注入和工具闭环。"""
+    """所有教育 Agent 的基类，封装 LangGraph ToolNode 子图、角色契约与动态 Skill 注入。"""
 
     agent_type: AgentType
     system_prompt: str
@@ -183,16 +214,18 @@ class BaseAgent:
 
     def __init__(
         self,
-        client: AsyncAnthropic,
+        client: Any,
         model: str,
         skill_manager: Optional[Any] = None,
         profile: Optional[AgentProfile] = None,
+        chat_model: Optional[Any] = None,
     ):
         self._client = client
+        self._chat_model = chat_model
         self.profile = profile or self.profile
-        self._model  = self.profile.model or model
+        self._model = self.profile.model or model
         self._skill_manager = skill_manager
-        self.stats   = AgentStats()
+        self.stats = AgentStats()
         self._last_tools_used: List[str] = []
         self._last_tool_traces: List[Dict[str, Any]] = []
         self._shared_tools: Dict[str, AgentToolSpec] = {}
@@ -226,7 +259,7 @@ class BaseAgent:
         except Exception as ex:
             ms = (time.monotonic() - t0) * 1000
             self.stats.total_ms += ms
-            logger.error(f"{self.agent_type.value} 处理失败: {ex}")
+            logger.error("%s 处理失败: %s", self.agent_type.value, ex)
             return AgentResponse(
                 agent_type=self.agent_type,
                 content="抱歉，当前辅导模块暂时不可用，请稍后重试或联系班主任老师协助。",
@@ -236,136 +269,27 @@ class BaseAgent:
             )
 
     async def _call_llm(self, req: Request) -> str:
-        def _clean(s: str) -> str:
-            return s.encode("utf-8", errors="ignore").decode("utf-8")
-
-        messages = []
-        if req.context:
-            messages.append({"role": "user", "content": f"[学情背景与知识库上下文]\n{_clean(req.context)}"})
-            messages.append({"role": "assistant", "content": "好的，我已了解学生历史学情和相关知识库资料。"})
-        if req.entities:
-            entities_text = json.dumps(req.entities, ensure_ascii=False)
-            messages.append({"role": "user", "content": f"[结构化教育参数]\n{_clean(entities_text)}"})
-            messages.append({"role": "assistant", "content": "好的，我会结合学科、学段、目标考试等结构化参数进行个性化辅导。"})
-        role_packet = self._build_role_packet(req)
-        if role_packet:
-            messages.append({"role": "user", "content": f"[角色输入契约]\n{_clean(role_packet)}"})
-            messages.append({"role": "assistant", "content": "好的，我会严格遵循该教学角色的输入输出契约。"})
-        messages.append({"role": "user", "content": _clean(req.message)})
-
-        tools = self.get_tools()
-        tools_used: List[str] = []
-        tool_traces: List[Dict[str, Any]] = []
-        for _ in range(3):
-            request_kwargs: Dict[str, Any] = {
-                "model": self._model,
-                "max_tokens": self.profile.max_tokens,
-                "temperature": self.profile.temperature,
-                "system": self._build_system_prompt(req),
-                "messages": messages,
-            }
-            if tools:
-                request_kwargs["tools"] = [
-                    {
-                        "name": spec.name,
-                        "description": spec.description,
-                        "input_schema": spec.input_schema,
-                    }
-                    for spec in tools.values()
-                ]
-            resp = await self._client.messages.create(**request_kwargs)
-            tool_uses = [block for block in (resp.content or []) if self._block_type(block) == "tool_use"]
-            if not tool_uses:
-                self._last_tools_used = tools_used
-                self._last_tool_traces = tool_traces
-                return extract_text_content(resp.content)
-
-            messages.append({"role": "assistant", "content": resp.content})
-            tool_results = []
-            for block in tool_uses:
-                name = self._block_value(block, "name")
-                tool_use_id = self._block_value(block, "id")
-                args = self._block_value(block, "input") or {}
-                spec = tools.get(name)
-                tool_t0 = time.monotonic()
-                call_success = True
-                result_success: Optional[bool] = None
-                error_text = ""
-                if spec is None:
-                    call_success = False
-                    result: Any = {"success": False, "error": f"工具不在 {self.agent_type.value} Agent 白名单中"}
-                    error_text = result["error"]
-                else:
-                    try:
-                        self._validate_tool_input(spec, args)
-                        result = spec.handler(req, args)
-                        if inspect.isawaitable(result):
-                            result = await result
-                        tools_used.append(name)
-                        if isinstance(result, dict) and "success" in result:
-                            result_success = bool(result.get("success"))
-                    except Exception as ex:
-                        call_success = False
-                        logger.warning("Agent 工具 %s 执行失败: %s", name, ex)
-                        error_text = str(ex)
-                        result = {"success": False, "error": error_text}
-                tool_latency_ms = (time.monotonic() - tool_t0) * 1000
-                if not error_text and isinstance(result, dict):
-                    error_text = str(result.get("error", "") or "")
-                tool_traces.append(
-                    {
-                        "agent_type": self.agent_type.value,
-                        "tool_name": name,
-                        "tool_use_id": tool_use_id,
-                        "input": dict(args),
-                        "success": call_success,
-                        "result_success": result_success,
-                        "latency_ms": round(tool_latency_ms, 1),
-                        "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
-                        "reranked": bool(result.get("reranked")) if isinstance(result, dict) else False,
-                        "error": error_text,
-                    }
-                )
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": json.dumps(result, ensure_ascii=False),
-                })
-            messages.append({"role": "user", "content": tool_results})
-
+        """通过 LangGraph Agent ⇄ ToolNode 子图执行单 Agent 推理与工具闭环。"""
+        content, tools_used, tool_traces = await run_agent_tool_subgraph(
+            agent_type_value=self.agent_type.value,
+            req=req,
+            system_prompt=self._build_system_prompt(req),
+            role_packet=self._build_role_packet(req),
+            tool_specs=self.get_tools(),
+            model_name=self._model,
+            temperature=self.profile.temperature,
+            max_tokens=self.profile.max_tokens,
+            chat_model=self._chat_model,
+            anthropic_client=self._client,
+            max_tool_rounds=_env_int("ECHOMIND_MAX_TOOL_ROUNDS", 3),
+        )
         self._last_tools_used = tools_used
         self._last_tool_traces = tool_traces
-        raise RuntimeError(f"{self.agent_type.value} 工具调用超过最大轮数")
-
-    @staticmethod
-    def _block_type(block: Any) -> Optional[str]:
-        if isinstance(block, dict):
-            return block.get("type")
-        return getattr(block, "type", None)
-
-    @staticmethod
-    def _block_value(block: Any, key: str) -> Any:
-        if isinstance(block, dict):
-            return block.get(key)
-        return getattr(block, key, None)
+        return content
 
     @staticmethod
     def _validate_tool_input(spec: AgentToolSpec, args: Any) -> None:
-        if not isinstance(args, dict):
-            raise ValueError("工具参数必须是 JSON 对象")
-        schema = spec.input_schema
-        for field_name in schema.get("required", []):
-            if field_name not in args:
-                raise ValueError(f"缺少必需参数: {field_name}")
-        properties = schema.get("properties", {})
-        unknown = set(args) - set(properties)
-        if unknown and schema.get("additionalProperties") is False:
-            raise ValueError(f"不允许的工具参数: {', '.join(sorted(unknown))}")
-        type_map = {"string": str, "number": (int, float), "integer": int, "boolean": bool}
-        for key, value in args.items():
-            expected = properties.get(key, {}).get("type")
-            if expected in type_map and not isinstance(value, type_map[expected]):
-                raise ValueError(f"参数 {key} 类型错误，期望 {expected}")
+        validate_tool_input(spec, args)
 
     def _build_system_prompt(self, req: Request) -> str:
         profile_prompt = (
@@ -666,10 +590,17 @@ class EscalationAgent(BaseAgent):
 class ResponseComposer:
     """多 Agent 协同汇总节点：统一主次教学逻辑、去重并保持一致的导师语气。"""
 
-    def __init__(self, client: AsyncAnthropic, model: str, skill_manager: Optional[Any] = None):
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        skill_manager: Optional[Any] = None,
+        chat_model: Optional[Any] = None,
+    ):
         self._client = client
         self._model = model
         self._skill_manager = skill_manager
+        self._chat_model = chat_model
 
     async def compose(self, req: Request, responses: List[AgentResponse]) -> str:
         successful = [r for r in responses if r.success and r.content.strip()]
@@ -695,16 +626,23 @@ class ResponseComposer:
             skill = self._skill_manager.prompt_for(req.message, "general")
             if skill:
                 prompt += f"\n\n[通用教育输出规范]\n{skill}"
+
         try:
-            response = await self._client.messages.create(
-                model=self._model,
-                max_tokens=_env_int("ECHOMIND_COMPOSER_MAX_TOKENS", 1400),
-                temperature=_env_float("ECHOMIND_COMPOSER_TEMPERATURE", 0.15),
-                messages=[{"role": "user", "content": prompt}],
-            )
-            content = extract_text_content(response.content).strip()
-            if content:
-                return content
+            if self._chat_model is not None:
+                ai_msg = await self._chat_model.ainvoke([HumanMessage(content=prompt)])
+                content = extract_langchain_text(getattr(ai_msg, "content", "")).strip()
+                if content:
+                    return content
+            else:
+                response = await self._client.messages.create(
+                    model=self._model,
+                    max_tokens=_env_int("ECHOMIND_COMPOSER_MAX_TOKENS", 1400),
+                    temperature=_env_float("ECHOMIND_COMPOSER_TEMPERATURE", 0.15),
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                content = extract_text_content(response.content).strip()
+                if content:
+                    return content
         except Exception as ex:
             logger.warning("Response Composer 失败，使用确定性合并: %s", ex)
 
@@ -714,14 +652,17 @@ class ResponseComposer:
         )
 
 
-# ── 多 Agent 编排器 ──────────────────────────────────────────────────────────
+# ── 多 Agent LangGraph 编排器 ─────────────────────────────────────────────────
 
 class AgentOrchestrator:
     """
-    知路多 Agent 编排器。
+    知路多 Agent LangGraph 编排器。
+
+    编排链路（由 LangGraph StateGraph 驱动）：
+      memory_read → intent → (clarification | rag → router → [human_approval(interrupt)] → 7 大专职 Agent 并行 Send → composer) → memory_write
 
     三层路由决策：
-      1. 意图与教育领域综合打分 → 确定主 Agent 与协同辅助 Agent
+      1. 意图与教育领域综合打分 → 确定主 Agent 与协同辅助 Agent（Send 并行扇出）
       2. 同类多实例按 Monitor 反馈的 routing_score() 选最优
       3. 专属 Agent 失败时自动降级到 GeneralAgent
     """
@@ -759,11 +700,22 @@ class AgentOrchestrator:
         skill_manager: Optional[Any] = None,
         rag_tool_manager: Optional[Any] = None,
         embedding_service: Optional[Any] = None,
+        memory_manager: Optional[Any] = None,
+        checkpointer: Optional[Any] = None,
+        llm_provider: Optional[str] = None,
+        use_langchain_model: bool = True,
     ):
+        self._api_key = api_key
+        self._base_url = base_url
+        self._default_model = model
+        self._llm_provider = llm_provider
+        self._use_langchain_model = use_langchain_model
+
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
         client = AsyncAnthropic(**kwargs)
+        self._client = client
 
         self._intent_recognizer = IntentRecognizer(
             api_key=api_key,
@@ -772,7 +724,20 @@ class AgentOrchestrator:
             embedding_service=embedding_service,
         )
         self._skill_manager = skill_manager
-        self._composer = ResponseComposer(client, model, skill_manager)
+        self._memory_manager = memory_manager
+        self._rag_tool_manager = rag_tool_manager
+
+        composer_chat_model = self._build_optional_chat_model(
+            model=model,
+            temperature=_env_float("ECHOMIND_COMPOSER_TEMPERATURE", 0.15),
+            max_tokens=_env_int("ECHOMIND_COMPOSER_MAX_TOKENS", 1400),
+        )
+        self._composer = ResponseComposer(
+            client,
+            model,
+            skill_manager,
+            chat_model=composer_chat_model,
+        )
         self._shared_tools: Dict[str, AgentToolSpec] = {}
         self._recent_tool_traces = deque(maxlen=_env_int("ECHOMIND_TOOL_TRACE_MAX", 200))
 
@@ -787,8 +752,41 @@ class AgentOrchestrator:
         }
         self.set_shared_tools(build_shared_rag_tools(rag_tool_manager))
 
-    @staticmethod
+        self._graph = build_zhilu_graph(
+            orchestrator=self,
+            agent_type_enum=AgentType,
+            agent_response_cls=AgentResponse,
+            request_cls=Request,
+            get_memory_manager=lambda: self._memory_manager,
+            get_rag_tool_manager=lambda: self._rag_tool_manager,
+            checkpointer=checkpointer,
+        )
+
+    def _build_optional_chat_model(
+        self,
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> Optional[Any]:
+        if not self._use_langchain_model:
+            return None
+        try:
+            cfg = resolve_llm_config(
+                api_key=self._api_key,
+                model=model,
+                base_url=self._base_url,
+                provider=self._llm_provider,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            return build_chat_model(cfg)
+        except Exception as ex:
+            logger.warning("构建 LangChain ChatModel 失败，将回退到 AsyncAnthropic 客户端: %s", ex)
+            return None
+
     def _make_agent(
+        self,
         agent_cls: type[BaseAgent],
         client: AsyncAnthropic,
         default_model: str,
@@ -798,7 +796,25 @@ class AgentOrchestrator:
         env_name = f"ECHOMIND_{agent_cls.agent_type.value.upper()}_MODEL"
         model = os.getenv(env_name, "").strip() or profile.model
         configured_profile = replace(profile, model=model) if model else profile
-        return agent_cls(client, default_model, skill_manager, profile=configured_profile)
+        effective_model = configured_profile.model or default_model
+
+        chat_model = None
+        if agent_cls is not EscalationAgent:
+            chat_model = self._build_optional_chat_model(
+                model=effective_model,
+                temperature=configured_profile.temperature,
+                max_tokens=configured_profile.max_tokens,
+            )
+
+        return agent_cls(
+            client,
+            default_model,
+            skill_manager,
+            profile=configured_profile,
+            chat_model=chat_model,
+        )
+
+    # ── 运行时服务装配（兼容 FastAPI lifespan 增量初始化）─────────────────────
 
     def set_skill_manager(self, skill_manager: Optional[Any]) -> None:
         self._skill_manager = skill_manager
@@ -812,6 +828,20 @@ class AgentOrchestrator:
         for agents in self._pool.values():
             for agent in agents:
                 agent.set_shared_tools(self._shared_tools)
+
+    def set_memory_manager(self, memory_manager: Optional[Any]) -> None:
+        self._memory_manager = memory_manager
+
+    def set_rag_tool_manager(self, rag_tool_manager: Optional[Any]) -> None:
+        self._rag_tool_manager = rag_tool_manager
+        self.set_shared_tools(build_shared_rag_tools(rag_tool_manager))
+
+    def get_graph_mermaid(self) -> str:
+        """导出当前 LangGraph 状态图的 Mermaid 拓扑定义，供调试与前端/文档可视化。"""
+        return self._graph.get_graph().draw_mermaid()
+
+    def get_graph_nodes(self) -> List[str]:
+        return list(self._graph.get_graph().nodes.keys())
 
     async def recognize_intent(
         self,
@@ -830,6 +860,8 @@ class AgentOrchestrator:
             "tools_used": list(result.tools_used),
             "tool_calls": list(result.tool_traces),
             "escalated": result.escalated,
+            "interrupted": result.interrupted,
+            "graph_trace": list(result.graph_trace),
             "latency_ms": round(result.latency_ms, 1),
         }
         self._recent_tool_traces.append(trace)
@@ -846,74 +878,256 @@ class AgentOrchestrator:
         limit = max(1, min(int(limit or 20), len(self._recent_tool_traces)))
         return list(reversed(list(self._recent_tool_traces)[-limit:]))
 
-    # ── 主入口 ────────────────────────────────────────────────────────────────
+    # ── LangGraph 主入口 ──────────────────────────────────────────────────────
 
-    async def run(self, req: Request) -> OrchestratorResult:
-        t0 = time.monotonic()
+    def _build_initial_graph_state(
+        self,
+        req: Request,
+        *,
+        use_memory: bool,
+        use_rag: bool,
+        thread_id: str,
+    ) -> Dict[str, Any]:
+        require_approval = bool(
+            req.require_human_approval or _env_bool("LANGGRAPH_HUMAN_APPROVAL_ENABLED", False)
+        )
+        return {
+            "request_id": req.request_id,
+            "user_id": req.user_id,
+            "conv_id": req.conv_id,
+            "thread_id": thread_id,
+            "message": req.message,
+            "context": req.context or "",
+            "memory_context": "",
+            "rag_context": "",
+            "full_context": req.context or "",
+            "history": list(req.history or []),
+            "intent": req.intent.value if req.intent else None,
+            "intent_group": req.intent_group,
+            "urgency": req.urgency.name if req.urgency else None,
+            "intent_confidence": float(req.intent_confidence),
+            "intent_source_scores": {},
+            "entities": dict(req.entities or {}),
+            "knowledge_used": False,
+            "knowledge_layer": None,
+            "needs_clarification": False,
+            "primary_agent": None,
+            "supporting_agents": [],
+            "routing_reason": "",
+            "routing_confidence": 0.0,
+            "require_human_approval": require_approval,
+            "human_approval_decision": None,
+            "approval_redirect_agent": None,
+            "approval_note": "",
+            "agent_responses": None,
+            "final_response": "",
+            "escalated": False,
+            "active_agent_types": [],
+            "tools_used": [],
+            "tool_traces": [],
+            "graph_trace": None,
+            "skip_memory_read": not use_memory,
+            "skip_memory_write": not use_memory,
+            "skip_rag": not use_rag,
+        }
 
-        if req.intent is None:
-            intent_result = await self._intent_recognizer.recognize(req.message, history=req.history)
-            req.intent = intent_result.intent
-            req.intent_group = intent_result.intent_group
-            req.urgency = intent_result.urgency
-            req.intent_confidence = intent_result.confidence
-            if not req.entities:
-                req.entities = intent_result.entities
+    @staticmethod
+    def _extract_interrupt_payload(raw_output: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        interrupts = raw_output.get("__interrupt__")
+        if not interrupts:
+            return None
+        first = interrupts[0]
+        value = getattr(first, "value", first)
+        if isinstance(value, dict):
+            return dict(value)
+        return {"value": value}
 
-        if self._needs_clarification(req):
-            result = OrchestratorResult(
-                request_id=req.request_id,
-                response=(
-                    "我还不能完全确定你当前最需要哪方面的学习帮助。"
-                    "可以告诉我你需要「知识点答疑」「作业题辅导」「学习计划制定」「考试大纲咨询」还是「课程推荐」吗？"
-                    "如果能补充一下学科或当前年级/目标考试，我会帮你更精准地解答。"
-                ),
-                agent_type=AgentType.GENERAL,
-                intent=req.intent,
-                escalated=False,
-                latency_ms=(time.monotonic() - t0) * 1000,
-                agent_types=[AgentType.GENERAL],
-                primary_agent=AgentType.GENERAL,
-                routing_reason="低置信度 OTHER 意图，先引导澄清学习诉求",
-                routing_confidence=req.intent_confidence,
+    def _state_to_result(
+        self,
+        state: Dict[str, Any],
+        *,
+        thread_id: str,
+        latency_ms: float,
+        interrupt_payload: Optional[Dict[str, Any]] = None,
+    ) -> OrchestratorResult:
+        primary_val = state.get("primary_agent") or AgentType.GENERAL.value
+        try:
+            primary_agent = AgentType(primary_val)
+        except ValueError:
+            primary_agent = AgentType.GENERAL
+
+        supporting_agents: List[AgentType] = []
+        for s in state.get("supporting_agents") or []:
+            try:
+                supporting_agents.append(AgentType(s))
+            except ValueError:
+                continue
+
+        active_agent_types: List[AgentType] = []
+        for a in state.get("active_agent_types") or []:
+            try:
+                active_agent_types.append(AgentType(a))
+            except ValueError:
+                continue
+        if not active_agent_types:
+            active_agent_types = [primary_agent]
+
+        response_text = state.get("final_response", "")
+        if interrupt_payload is not None and not response_text:
+            response_text = str(
+                interrupt_payload.get(
+                    "prompt",
+                    "当前请求已进入人工教研/班主任审批环节，等待人工确认后继续处理。",
+                )
             )
-            self._record_tool_trace(result)
-            return result
 
-        decision = self._route_decision(req)
-        if decision.multi_agent:
-            return await self.run_parallel(req, decision)
+        return OrchestratorResult(
+            request_id=state.get("request_id", ""),
+            response=response_text,
+            agent_type=active_agent_types[0],
+            intent=parse_intent(state.get("intent")),
+            escalated=bool(state.get("escalated", False)),
+            latency_ms=latency_ms,
+            agent_types=active_agent_types,
+            primary_agent=primary_agent,
+            supporting_agents=supporting_agents,
+            tools_used=list(state.get("tools_used") or []),
+            tool_traces=list(state.get("tool_traces") or []),
+            routing_reason=str(state.get("routing_reason", "")),
+            routing_confidence=float(state.get("routing_confidence", 0.0)),
+            graph_trace=list(state.get("graph_trace") or []),
+            knowledge_used=bool(state.get("knowledge_used", False)),
+            knowledge_layer=state.get("knowledge_layer"),
+            intent_group=str(state.get("intent_group") or "other"),
+            intent_confidence=float(state.get("intent_confidence", 0.0)),
+            intent_source_scores=dict(state.get("intent_source_scores") or {}),
+            entities=dict(state.get("entities") or {}),
+            interrupted=interrupt_payload is not None,
+            interrupt_payload=interrupt_payload,
+            thread_id=thread_id,
+        )
 
-        response = await self._execute(req, decision.primary_agent)
+    async def run(
+        self,
+        req: Request,
+        *,
+        use_memory: bool = False,
+        use_rag: bool = False,
+        thread_id: Optional[str] = None,
+    ) -> OrchestratorResult:
+        """
+        执行 LangGraph 状态图编排。
 
-        escalated = False
-        if response.escalate or req.urgency == UrgencyLevel.CRITICAL or req.intent in (
-            IntentCategory.ESCALATION,
-            IntentCategory.HUMAN_HANDOFF,
-        ):
-            escalated = True
-            logger.warning(f"请求 {req.request_id} 触发人工升级: urgency={req.urgency}")
+        - 默认 use_memory=False, use_rag=False：兼容历史调用方与评测/单测仅跑编排层的习惯
+        - 传 use_memory=True, use_rag=True（如 /chat）：执行完整
+          memory_read → intent → rag → router → 专职 Agent / human_approval → composer → memory_write 全链路
+        """
+        t0 = time.monotonic()
+        eff_thread_id = thread_id or req.thread_id or f"{req.conv_id or 'conv'}:{req.request_id}"
+        initial_state = self._build_initial_graph_state(
+            req,
+            use_memory=use_memory,
+            use_rag=use_rag,
+            thread_id=eff_thread_id,
+        )
+        config = {"configurable": {"thread_id": eff_thread_id}}
 
-        result = OrchestratorResult(
-            request_id=req.request_id,
-            response=response.content,
-            agent_type=response.agent_type,
-            intent=req.intent,
-            escalated=escalated,
+        raw_out = await self._graph.ainvoke(initial_state, config=config)
+        interrupt_payload = self._extract_interrupt_payload(raw_out)
+
+        if interrupt_payload is not None:
+            snapshot = await self._graph.aget_state(config)
+            merged_state = dict(getattr(snapshot, "values", None) or raw_out)
+        else:
+            merged_state = dict(raw_out)
+
+        result = self._state_to_result(
+            merged_state,
+            thread_id=eff_thread_id,
             latency_ms=(time.monotonic() - t0) * 1000,
-            agent_types=[response.agent_type],
-            primary_agent=decision.primary_agent,
-            supporting_agents=[],
-            tools_used=list(response.tools_used),
-            tool_traces=list(response.tool_traces),
-            routing_reason=decision.reason,
-            routing_confidence=decision.confidence,
+            interrupt_payload=interrupt_payload,
         )
         self._record_tool_trace(result)
         return result
 
+    async def resume(self, thread_id: str, decision: Any) -> OrchestratorResult:
+        """恢复被 human_approval(interrupt) 暂停的 LangGraph 会话检查点。"""
+        t0 = time.monotonic()
+        config = {"configurable": {"thread_id": thread_id}}
+        raw_out = await self._graph.ainvoke(Command(resume=decision), config=config)
+        interrupt_payload = self._extract_interrupt_payload(raw_out)
+        merged_state = dict(raw_out)
+        if interrupt_payload is not None:
+            snapshot = await self._graph.aget_state(config)
+            merged_state = dict(getattr(snapshot, "values", None) or raw_out)
+
+        result = self._state_to_result(
+            merged_state,
+            thread_id=thread_id,
+            latency_ms=(time.monotonic() - t0) * 1000,
+            interrupt_payload=interrupt_payload,
+        )
+        self._record_tool_trace(result)
+        return result
+
+    async def astream_events(
+        self,
+        req: Request,
+        *,
+        use_memory: bool = True,
+        use_rag: bool = True,
+        thread_id: Optional[str] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """流式输出 LangGraph 各节点执行进度与最终回复（供 SSE /chat/stream 使用）。"""
+        t0 = time.monotonic()
+        eff_thread_id = thread_id or req.thread_id or f"{req.conv_id or 'conv'}:{req.request_id}"
+        initial_state = self._build_initial_graph_state(
+            req,
+            use_memory=use_memory,
+            use_rag=use_rag,
+            thread_id=eff_thread_id,
+        )
+        config = {"configurable": {"thread_id": eff_thread_id}}
+
+        interrupt_payload: Optional[Dict[str, Any]] = None
+        async for update in self._graph.astream(initial_state, config=config, stream_mode="updates"):
+            if "__interrupt__" in update:
+                interrupt_payload = self._extract_interrupt_payload(update)
+                yield {
+                    "event": "interrupt",
+                    "thread_id": eff_thread_id,
+                    "request_id": req.request_id,
+                    "payload": interrupt_payload,
+                }
+                continue
+            for node_name, node_delta in update.items():
+                yield {
+                    "event": "node_update",
+                    "node": node_name,
+                    "thread_id": eff_thread_id,
+                    "request_id": req.request_id,
+                    "primary_agent": node_delta.get("primary_agent") if isinstance(node_delta, dict) else None,
+                    "supporting_agents": node_delta.get("supporting_agents") if isinstance(node_delta, dict) else None,
+                    "intent": node_delta.get("intent") if isinstance(node_delta, dict) else None,
+                    "knowledge_used": node_delta.get("knowledge_used") if isinstance(node_delta, dict) else None,
+                }
+
+        snapshot = await self._graph.aget_state(config)
+        final_state = dict(getattr(snapshot, "values", None) or {})
+        result = self._state_to_result(
+            final_state,
+            thread_id=eff_thread_id,
+            latency_ms=(time.monotonic() - t0) * 1000,
+            interrupt_payload=interrupt_payload,
+        )
+        self._record_tool_trace(result)
+        yield {
+            "event": "final",
+            "result": result,
+        }
+
     async def run_parallel(self, req: Request, decision: RoutingDecision) -> OrchestratorResult:
-        """复合教育问题并行协作，例如“讲知识点 + 制定学习计划”或“考纲咨询 + 课程推荐”。"""
+        """复合教育问题并行协作（兼容直接调用，正常主链路已由 LangGraph Send() 扇出驱动）。"""
         t0 = time.monotonic()
         agent_types = decision.agent_types
         tasks = [self._execute(req, at) for at in agent_types]
@@ -1192,7 +1406,7 @@ class AgentOrchestrator:
         response = await agent.handle(req)
 
         if not response.success and agent_type not in (AgentType.GENERAL, AgentType.ESCALATION):
-            logger.warning(f"{agent_type.value} 失败，降级到 GeneralAgent")
+            logger.warning("%s 失败，降级到 GeneralAgent", agent_type.value)
             fallback = self._best_agent(AgentType.GENERAL)
             if fallback:
                 response = await fallback.handle(req)
