@@ -75,6 +75,7 @@ async def lifespan(app: FastAPI):
     print(BANNER, flush=True)
 
     from agents.agent_orchestrator import AgentOrchestrator, build_shared_rag_tools
+    from core.embedding import EmbeddingService
     from core.intent_recognizer import IntentRecognizer
     from core.skill_loader import SkillManager
     from evaluation.evaluator import EndToEndEvaluator
@@ -86,10 +87,18 @@ async def lifespan(app: FastAPI):
     cfg = _anthropic_cfg()
     logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
 
+    embedding_service = EmbeddingService()
+    logger.info("Embedding 服务已就绪: %s", embedding_service.info())
+
+    milvus_uri = os.getenv("MILVUS_URI", "http://milvus:19530")
+    milvus_token = os.getenv("MILVUS_TOKEN", "")
+    milvus_db = os.getenv("MILVUS_DB_NAME", "default")
+
     recognizer = IntentRecognizer(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
+        embedding_service=embedding_service,
     )
 
     skills_dir = os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
@@ -104,13 +113,15 @@ async def lifespan(app: FastAPI):
         base_url=cfg.get("base_url"),
         model=cfg["model"],
         skill_manager=_skill_manager,
+        embedding_service=embedding_service,
     )
 
     _memory = MemoryManager(
         redis_url=os.getenv("REDIS_URL", "redis://redis:6379/0"),
-        chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "./data/chroma"),
+        milvus_uri=milvus_uri,
+        milvus_token=milvus_token,
+        milvus_db=milvus_db,
+        embedding_service=embedding_service,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
@@ -122,12 +133,13 @@ async def lifespan(app: FastAPI):
         model=cfg["model"],
     )
     kb = KnowledgeBase(
-        chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "./data/chroma"),
+        milvus_uri=milvus_uri,
+        milvus_token=milvus_token,
+        milvus_db=milvus_db,
+        embedding_service=embedding_service,
     )
     logger.info(
-        f"教育分层知识库已加载: 总计 {await kb.doc_count_async()} 个片段，分层分布={await kb.layer_stats_async()}"
+        f"教育分层知识库已加载 ({kb.backend_info()['backend']}): 总计 {await kb.doc_count_async()} 个片段，分层分布={await kb.layer_stats_async()}"
     )
 
     def knowledge_fallback(params: Dict[str, Any], context: Optional[Dict[str, Any]], error: str):
@@ -144,7 +156,7 @@ async def lifespan(app: FastAPI):
 
     _tool_manager.register(Tool(
         name="knowledge_search",
-        description="搜索知路教育分层知识库（ChromaDB 向量 + 词法多路混合召回）",
+        description="搜索知路教育分层知识库（Milvus 2.5+ Dense HNSW + BM25 稀疏向量原生混合召回）",
         handler=kb.search_handler,
         schema={
             "type": "object",
@@ -606,6 +618,7 @@ async def knowledge_stats():
     return {
         "total_chunks": await kb.doc_count_async(),
         "layers": await kb.layer_stats_async(),
+        "backend": kb.backend_info(),
     }
 
 
@@ -670,10 +683,12 @@ async def _cli():
     print("知路教育辅导平台 CLI — 输入 quit 退出\n")
 
     from agents.agent_orchestrator import AgentOrchestrator, Request
+    from core.embedding import EmbeddingService
     from core.skill_loader import SkillManager
     from memory.conversation_memory import MemoryManager, MsgRole
 
     cfg = _anthropic_cfg()
+    embedding_service = EmbeddingService()
     skill_manager = SkillManager(
         root_dir=os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills")),
         max_prompt_chars=int(os.getenv("ECHOMIND_SKILLS_MAX_PROMPT_CHARS", "5000")),
@@ -684,12 +699,14 @@ async def _cli():
         base_url=cfg.get("base_url"),
         model=cfg["model"],
         skill_manager=skill_manager,
+        embedding_service=embedding_service,
     )
     mem = MemoryManager(
         redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        chroma_host=os.getenv("CHROMA_HOST", "localhost"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "./data/chroma"),
+        milvus_uri=os.getenv("MILVUS_URI", "http://localhost:19530"),
+        milvus_token=os.getenv("MILVUS_TOKEN", ""),
+        milvus_db=os.getenv("MILVUS_DB_NAME", "default"),
+        embedding_service=embedding_service,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
