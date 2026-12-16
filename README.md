@@ -1,169 +1,100 @@
-# EchoMind
+# 知路 Agent 教育辅导平台 (`teech-agent`)
 
-EchoMind 是一个面向客服/运营场景的多 Agent 智能系统。它不是单纯的聊天机器人，而是把以下能力串成闭环：
+面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + MCP + Redis + ChromaDB + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「意图识别与参数提取 → 分层知识库 RAG → 多 Agent 协同编排 → 三层学情记忆 → 动态 Skills 插件 → 监控与 LLM-as-Judge 评测」完整工程闭环。
 
-- 细粒度意图识别
-- 路由驱动的多 Agent 编排
-- 意图驱动 RAG 检索
-- Redis + ChromaDB 分层记忆
-- 动态 Skills 注入
-- 在线监控与路由降权
-- LLM-as-Judge 端到端评测
+## 核心架构与技术亮点
 
-## 你可以先看什么
+1. **三路融合意图识别与结构化参数提取** (`core/intent_recognizer.py`)
+   - **LLM Few-shot（70%）+ Embedding 向量相似度（20%）+ 规则关键词（10%）** 三路并行融合，支持细粒度教育意图修正（共覆盖 20+ 教育意图类别）。
+   - 内置规则引擎零延迟提取 `subject`（学科）、`grade_level`（学段）、`exam_type`（目标考试）、`topic`（知识点）、`timeframe`（周期）、`difficulty`（基础水平）等结构化参数。
 
-- [技术亮点](wiki/技术亮点.md)
-- [重点代码](wiki/重点代码.md)
-- [业务流程说明](wiki/业务流程说明.md)
-- [完整使用指南](wiki/完整使用指南.md)
+2. **ChromaDB 分层知识库与查询改写** (`mcp/knowledge_base.py`, `mcp/tool_manager.py`)
+   - 物理隔离 4 大教育知识层：`textbook`（教材核心知识点）、`homework_bank`（作业思路与高频错因）、`exam_guide`（考纲与备考指南）、`course_catalog`（体系化课程目录）。
+   - 结合 **Query Rewrite（教育口语化查询改写）**，将学生口语提问扩写为规范学科术语多角度子查询，显著提升召回率。
 
-## 快速开始
+3. **意图门控 RAG、多路召回、LLM 重排与工具高可用治理** (`api/main.py`, `mcp/tool_manager.py`)
+   - **意图门控 RAG**：纯寒暄、致谢、人工转接跳过无效知识检索；教育类意图自动映射到对应优先知识层。
+   - **多路混合召回 + RRF 融合 + LLM 重排**：结合 ChromaDB 向量语义召回与词法/术语匹配召回，经 RRF 融合后由 LLM Rerank 精排。
+   - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
-### 1. 准备环境
+4. **7 大教育专职 Agent 与多 Agent 并行协同** (`agents/agent_orchestrator.py`, `agents/tools.py`)
+   - `GeneralAgent`：通用学习导诊与学情分流（`inspect_request_context`, `suggest_learning_fields`）
+   - `KnowledgeQAAgent`：知识点答疑专家（`lookup_concept_card`, `build_concept_comparison`）
+   - `HomeworkTutorAgent`：苏格拉底式作业辅导导师（`decompose_homework_problem`, `diagnose_student_mistake`）
+   - `StudyPlanAgent`：个性化学习计划规划师（`generate_study_schedule`, `calculate_review_intervals`）
+   - `ExamConsultAgent`：考试大纲与备考顾问（`query_exam_blueprint`, `estimate_prep_roadmap`）
+   - `CourseRecommendAgent`：课程匹配与路径规划顾问（`match_courses`, `build_learning_path`）
+   - `EscalationAgent`：人工教研/班主任非 LLM 确定性交接节点（`create_handoff_summary`）
+   - 所有 Agent 共享分层 RAG 工具 `search_knowledge_base`，严格隔离工具白名单并做 JSON Schema 校验；复合提问（如“讲知识点 + 定学习计划”）自动触发多 Agent 并行协作并由 `ResponseComposer` 统一汇总。
 
-- Docker
-- Docker Compose
-- `ANTHROPIC_API_KEY`
+5. **三层学情记忆架构** (`memory/conversation_memory.py`)
+   - **工作记忆（Redis）** + **历史摘要与情景记忆（Redis + ChromaDB）** + **学生学情画像（ChromaDB）**，自动提炼年级、目标考试、薄弱知识点、已掌握主题和每日可用时长，支撑长会话连续性与个性化辅导。
 
-如果使用兼容 Anthropic 协议的第三方模型服务，也可以配置：
+6. **动态 Skills 插件热加载与 120 条教育评测集闭环** (`core/skill_loader.py`, `skills/`, `evaluation/evaluator.py`)
+   - 内置 6 大教育动态 Skills（`general_tutoring` / `knowledge_qa` / `homework_tutoring` / `study_planning` / `exam_consultation` / `course_recommendation`），支持 `POST /skills/reload` 零重启热更新。
+   - **LLM-as-Judge 自动化评测**：内置 **120 条在线教育评测集**（100 条多元教育意图用例 + 20 条单/多轮辅导对话用例），输出意图准确率、Macro-F1、四维教学质量分与 5 分制综合评分，支持基线持久化与回归检测。
 
-```env
-ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
-ANTHROPIC_MODEL=deepseek-v4-pro
-ANTHROPIC_API_KEY=your_key
+## 项目结构
+
+```text
+api/main.py                     FastAPI 入口、意图门控分层 RAG 与 REST API
+agents/agent_orchestrator.py    7 大教育专职 Agent、三层路由、并行协作与 ResponseComposer
+agents/tools.py                 14 个教育领域专职工具 + 共享分层 RAG 工具
+core/intent_recognizer.py       三路融合意图识别 + 教育结构化实体提取
+core/skill_loader.py            动态 Skills 插件热加载引擎
+mcp/knowledge_base.py           ChromaDB 四层教育知识库 + 向量/词法多路混合召回 (RRF)
+mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
+memory/conversation_memory.py   Redis + ChromaDB 工作记忆/历史摘要/学生学情画像三层记忆
+monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
+evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
+skills/                         6 大教育动态 Skills (SKILL.md)
+frontend/                       React + Vite + Three.js 3D 神经拓扑可视化控制台
+tests/                          自动化单元测试套件
 ```
 
-### 2. 配置环境变量
+## 快速启动
 
-复制示例配置：
+### 1. 配置环境变量
 
 ```bash
 cp .env.example .env
+# 在 .env 中填写 ANTHROPIC_API_KEY（及可选 ANTHROPIC_BASE_URL / ANTHROPIC_MODEL）
 ```
 
-最少确认这些变量可用：
-
-```env
-ANTHROPIC_API_KEY=your_api_key
-REDIS_PASSWORD=echomind123
-```
-
-### 3. 启动服务
-
-推荐直接启动全栈：
+### 2. Docker Compose 一键启动（推荐）
 
 ```bash
 docker compose up -d --build
 ```
 
-查看状态：
+### 3. 本地开发运行
 
 ```bash
-docker compose ps
+# 后端 API
+pip install -r requirements.txt
+uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+
+# 前端 3D 控制台
+cd frontend
+pnpm install
+pnpm dev
 ```
 
-看日志：
+### 4. 运行单元测试
 
 ```bash
-docker compose logs -f echomind
+python -m pytest -v
 ```
 
-### 4. 访问入口
+## 核心接口
 
-- API: `http://localhost:8000`
-- Swagger: `http://localhost:8000/docs`
-- Nginx: `http://localhost`
-- Health: `http://localhost:8000/health`
-
-## 核心功能
-
-### 对话主链路
-
-`POST /chat`
-
-流程是：
-
-```text
-读取记忆 -> 意图识别 -> 知识检索 -> Agent 路由 -> 回复生成 -> 写回记忆
-```
-
-### 知识库
-
-- `POST /search`
-- `POST /knowledge/add`
-- `POST /knowledge/upload`
-- `GET /knowledge/stats`
-
-### Skills
-
-- `GET /skills`
-- `POST /skills/reload`
-
-### 监控与评测
-
-- `GET /monitor`
-- `POST /eval/run`
-
-## 项目结构
-
-```text
-api/main.py                  FastAPI 入口
-agents/agent_orchestrator.py 多 Agent 编排
-core/intent_recognizer.py    三路融合意图识别
-core/skill_loader.py         动态 Skills 加载
-memory/conversation_memory.py  Redis + ChromaDB 记忆
-mcp/tool_manager.py          工具层、缓存、熔断、重排
-mcp/knowledge_base.py        ChromaDB 知识库
-monitor/performance_monitor.py 在线监控
-evaluation/evaluator.py      端到端评测
-wiki/                       详细文档
-skills/                     动态业务规则
-data/                       持久化数据
-```
-
-## 运行时架构
-
-```text
-用户请求
-  -> /chat
-  -> MemoryManager 读取工作记忆、情景记忆、用户画像
-  -> IntentRecognizer 输出 intent / intent_group / urgency / entities
-  -> 按意图决定是否检索知识库
-  -> AgentOrchestrator 路由到 General / Technical / Billing / Escalation
-  -> Skills 注入、工具调用、回复生成
-  -> 写回 Redis 和 ChromaDB
-  -> Monitor 采集在线指标
-  -> Evaluator 做意图识别和回复质量评测
-```
-
-## 主要端口
-
-| 服务 | 端口 |
-|---|---:|
-| EchoMind API | 8000 |
-| ChromaDB | 8001 |
-| Redis | 6379 |
-| Prometheus | 9090 |
-| Nginx | 80 |
-
-## 开发和调试
-
-常用顺序：
-
-```text
-1. /health
-2. /chat
-3. /skills
-4. /monitor
-5. /eval/run
-```
-
-如果你只想看项目怎么工作，直接读：
-
-- [EchoMind定位与技术亮点](wiki/EchoMind定位与技术亮点.md)
-- [技术亮点](wiki/技术亮点.md)
-- [重点代码](wiki/重点代码.md)
-
-## 一句话概括
-
-EchoMind 是一个可观测、可评测、可降级的多 Agent 客服运行时。
+| 接口 | 说明 |
+|---|---|
+| `POST /chat` | 教育辅导主对话接口（三层记忆 + 意图识别 + 门控分层 RAG + 多 Agent 协同） |
+| `POST /search` | 查询改写 + 分层多路混合召回 + LLM 重排检索接口（支持 `layer` / `subject`） |
+| `POST /knowledge/add` | 批量导入分层教育文档（`textbook` / `homework_bank` / `exam_guide` / `course_catalog`） |
+| `GET /knowledge/stats` | 查看各知识层文档片段统计 |
+| `GET /skills` / `POST /skills/reload` | 查看或热加载 6 大教育动态 Skills |
+| `GET /monitor` / `GET /metrics` | 实时监控、路由降权状态与 Prometheus 指标 |
+| `GET /trace/tools` | 查看最近多 Agent 与工具调用轨迹 |
+| `POST /eval/run` | 运行内置 120 条教育评测集（支持 `sample_size` 抽样）并做基线回归检测 |

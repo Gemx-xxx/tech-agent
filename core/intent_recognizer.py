@@ -1,13 +1,14 @@
 """
-亮点：端到端意图识别
+知路教育辅导平台 —— 端到端意图识别与结构化参数提取
 
 三路融合策略：
-  1. LLM 语义理解（权重 70%）—— 主力，理解复杂语义和上下文
-  2. Embedding 向量相似度（权重 20%）—— 快速匹配常见表达
-  3. 关键词模式匹配（权重 10%）—— 零延迟兜底
+  1. LLM Few-shot 语义理解（权重 70%）—— 理解学生复杂/口语化提问及上下文
+  2. Embedding 向量相似度（权重 20%）—— 快速匹配教育高频表达
+  3. 规则/关键词模式匹配（权重 10%）—— 零延迟兜底与细粒度意图修正
 
-三路结果通过加权投票合并，置信度低于阈值时降级为 OTHER。
-LLM 和 Embedding 并行调用，不串行等待。
+并结合规则引擎抽取教育结构化参数：
+  subject（学科）、grade_level（学段/年级）、exam_type（目标考试）、
+  timeframe（时间周期）、topic（知识点）、difficulty（难度/基础水平）。
 """
 import asyncio
 import hashlib
@@ -27,25 +28,34 @@ logger = logging.getLogger(__name__)
 
 
 class IntentCategory(Enum):
-    QUERY      = "query"       # 查询信息
-    COMPLAINT  = "complaint"   # 投诉不满
-    REQUEST    = "request"     # 请求操作
-    GREETING   = "greeting"    # 问候
-    ESCALATION = "escalation"  # 要求升级/转人工
-    TECHNICAL  = "technical"   # 技术问题
-    BILLING    = "billing"     # 账单/退款
-    ACCOUNT    = "account"     # 账户管理
-    FEEDBACK   = "feedback"    # 正面反馈
-    ORDER_STATUS = "order_status"        # 订单状态
-    LOGISTICS = "logistics"              # 物流配送
-    REFUND = "refund"                    # 退款/退货
-    INVOICE = "invoice"                  # 发票
-    PAYMENT_ISSUE = "payment_issue"      # 支付/扣款异常
-    ACCOUNT_SECURITY = "account_security" # 账户安全
-    TECHNICAL_LOGIN = "technical_login"  # 登录认证故障
-    TECHNICAL_CRASH = "technical_crash"  # 崩溃/错误码
-    HUMAN_HANDOFF = "human_handoff"      # 转人工
-    OTHER      = "other"
+    # ── 五大教育核心场景（大类 + 细粒度子意图）────────────────────────────────
+    KNOWLEDGE_QA       = "knowledge_qa"        # 知识点答疑（大类）
+    CONCEPT_EXPLAIN    = "concept_explain"     # 概念/原理解析
+    FORMULA_DERIVATION = "formula_derivation"  # 公式推导与对比辨析
+
+    HOMEWORK_TUTOR     = "homework_tutor"      # 作业辅导（大类）
+    PROBLEM_SOLVING    = "problem_solving"     # 题目分步引导与求解
+    ERROR_DIAGNOSIS    = "error_diagnosis"     # 错题诊断与步骤批改
+
+    STUDY_PLAN         = "study_plan"          # 学习计划（大类）
+    SCHEDULE_PLANNING  = "schedule_planning"   # 阶段/周/日学习规划
+    WEAKNESS_REVIEW    = "weakness_review"     # 薄弱知识点巩固与复习安排
+
+    EXAM_CONSULT       = "exam_consult"        # 考试咨询（大类）
+    EXAM_SYLLABUS      = "exam_syllabus"       # 考纲/题型/高频考点咨询
+    EXAM_STRATEGY      = "exam_strategy"       # 备考策略/时间线/冲刺建议
+
+    COURSE_RECOMMEND   = "course_recommend"    # 课程推荐（大类）
+    COURSE_MATCHING    = "course_matching"     # 按基础/目标选课匹配
+    LEARNING_PATH      = "learning_path"       # 体系化课程进阶路线
+
+    # ── 通用交互与教务升级 ────────────────────────────────────────────────────
+    GREETING           = "greeting"            # 问候/开场
+    FEEDBACK           = "feedback"            # 学习反馈/好评
+    COMPLAINT          = "complaint"           # 学习受挫/体验抱怨
+    ESCALATION         = "escalation"          # 要求升级/教务处理
+    HUMAN_HANDOFF      = "human_handoff"       # 转人工名师/班主任
+    OTHER              = "other"               # 其他/需澄清
 
 
 class UrgencyLevel(Enum):
@@ -57,76 +67,194 @@ class UrgencyLevel(Enum):
 
 @dataclass
 class IntentResult:
-    intent:     IntentCategory
-    confidence: float
-    urgency:    UrgencyLevel
-    intent_group: str
-    entities:   Dict[str, List[str]]   # 从消息中提取的实体
-    reasoning:  str
-    latency_ms: float
+    intent:        IntentCategory
+    confidence:    float
+    urgency:       UrgencyLevel
+    intent_group:  str
+    entities:      Dict[str, List[str]]   # 抽取的教育结构化参数
+    reasoning:     str
+    latency_ms:    float
     source_scores: Dict[str, float] = field(default_factory=dict)
 
 
 # ── Few-shot 模板（同时用于 LLM 示例和 Embedding 匹配）────────────────────────
 _TEMPLATES: Dict[IntentCategory, List[str]] = {
-    IntentCategory.QUERY:      ["我的订单状态是什么？", "如何重置密码？", "快递什么时候到？"],
-    IntentCategory.COMPLAINT:  ["等了好几个小时！", "服务太差了！", "一直没人处理！"],
-    IntentCategory.REQUEST:    ["帮我取消订单", "我需要修改地址", "请协助退款"],
-    IntentCategory.GREETING:   ["你好", "嗨，有人吗", "早上好"],
-    IntentCategory.ESCALATION: ["我要投诉！", "转人工客服", "找你们经理"],
-    IntentCategory.TECHNICAL:  ["应用一直崩溃", "无法登录", "出现500错误"],
-    IntentCategory.BILLING:    ["为什么扣了两次款？", "申请退款", "发票问题"],
-    IntentCategory.ACCOUNT:    ["修改邮箱", "注销账户", "更新个人信息"],
-    IntentCategory.FEEDBACK:   ["服务很棒！", "非常满意", "给个好评"],
-    IntentCategory.ORDER_STATUS: ["我的订单现在是什么状态？", "订单有没有发货？", "订单处理到哪一步了？"],
-    IntentCategory.LOGISTICS: ["快递什么时候到？", "物流一直不更新", "配送要多久？"],
-    IntentCategory.REFUND: ["我要申请退款", "退货退款怎么处理？", "退款多久到账？"],
-    IntentCategory.INVOICE: ["帮我开发票", "发票抬头怎么改？", "电子发票在哪里？"],
-    IntentCategory.PAYMENT_ISSUE: ["为什么重复扣款？", "支付失败怎么办？", "这个月多扣了钱"],
-    IntentCategory.ACCOUNT_SECURITY: ["账户被盗了", "发现异常登录", "我要重置密码"],
-    IntentCategory.TECHNICAL_LOGIN: ["登录一直报401", "验证码收不到", "无法登录账号"],
-    IntentCategory.TECHNICAL_CRASH: ["应用一直崩溃", "页面报500错误", "系统闪退"],
-    IntentCategory.HUMAN_HANDOFF: ["转人工客服", "我要找人工", "请升级处理"],
+    IntentCategory.KNOWLEDGE_QA: [
+        "什么是导数的几何意义？",
+        "TCP三次握手和四次挥手有什么区别？",
+        "帮我讲一下操作系统的虚拟内存原理",
+    ],
+    IntentCategory.CONCEPT_EXPLAIN: [
+        "能通俗解释一下什么是动态规划的状态转移方程吗？",
+        "牛顿第二定律和惯性参考系怎么理解？",
+        "线性代数里特征值和特征向量到底代表什么？",
+    ],
+    IntentCategory.FORMULA_DERIVATION: [
+        "分部积分公式是怎么推导出来的？",
+        "贝叶斯公式和条件概率公式有什么区别和联系？",
+        "帮我推导一下等比数列求和公式",
+    ],
+    IntentCategory.HOMEWORK_TUTOR: [
+        "这道高数作业题我卡住了，能一步步提示我怎么做吗？",
+        "帮我辅导一下这道动态规划编程题的思路",
+        "今晚的物理作业电磁感应大题完全没思路",
+    ],
+    IntentCategory.PROBLEM_SOLVING: [
+        "这道求函数极值的题目第一步应该先求导吗？",
+        "帮我拆解一下这道二叉树层序遍历的题干思路",
+        "已知加速度和时间求位移，这道题该怎么列方程？",
+    ],
+    IntentCategory.ERROR_DIAGNOSIS: [
+        "我这道概率题算出来是1/3但答案是1/2，帮我看看哪一步错了",
+        "帮我批改一下这段英文作文的语法错误",
+        "这道定积分作业我总是漏掉换元后的上下限，怎么排查错因？",
+    ],
+    IntentCategory.STUDY_PLAN: [
+        "帮我制定一个两周的高数期末复习计划",
+        "每天晚上只有2小时，帮我规划一下英语六级学习安排",
+        "距离考研还有60天，帮我做个冲刺时间表",
+    ],
+    IntentCategory.SCHEDULE_PLANNING: [
+        "给我安排一份未来30天每天1.5小时的数据结构学习日程",
+        "高二下学期数学和物理怎么分配每周学习时间？",
+        "寒假4周想系统学完Python基础，帮我排一下周计划",
+    ],
+    IntentCategory.WEAKNESS_REVIEW: [
+        "我导数和立体几何老是错，怎么安排错题复盘和薄弱点巩固？",
+        "按艾宾浩斯记忆曲线帮我安排英语单词和错题复习节奏",
+        "上次模拟考计算机网络丢分很多，怎么针对性补弱？",
+    ],
+    IntentCategory.EXAM_CONSULT: [
+        "考研408计算机学科专业基础考哪些科目？",
+        "英语六级CET-6阅读和听力各占多少分？",
+        "高考数学新课标卷题型结构和时间分配是怎样的？",
+    ],
+    IntentCategory.EXAM_SYLLABUS: [
+        "考研数学二大纲里线性代数和高等数学分值占比是多少？",
+        "软考软件设计师上午题和下午题的高频考点有哪些？",
+        "计算机408考纲中操作系统和数据结构的重点章节是什么？",
+    ],
+    IntentCategory.EXAM_STRATEGY: [
+        "距离六级考试只剩一个月，冲刺阶段怎么提分最有效？",
+        "考研二轮强化期应该先刷真题还是继续看网课？",
+        "考场上数学压轴题时间不够用，有什么答题策略？",
+    ],
+    IntentCategory.COURSE_RECOMMEND: [
+        "我是零基础大一新生，推荐一门数据结构与算法入门课",
+        "想冲刺考研408，有什么适合的体系化课程推荐吗？",
+        "高二物理电磁学很差，推荐哪个专题提分课程？",
+    ],
+    IntentCategory.COURSE_MATCHING: [
+        "帮我对比并匹配一门适合基础薄弱同学的高等数学网课",
+        "我每天只能学1小时，有没有轻量级的英语六级听力刷题课？",
+        "有没有适合准备蓝桥杯和算法面试的Python实战课？",
+    ],
+    IntentCategory.LEARNING_PATH: [
+        "从零开始学AI和Python后端开发，推荐一条完整课程进阶路线",
+        "考研数学从基础到强化再到冲刺应该按什么顺序选课？",
+        "想把计算机四大件系统学一遍，课程先后学习路径怎么安排？",
+    ],
+    IntentCategory.GREETING: [
+        "你好，老师在吗？",
+        "嗨，我想开始今天的学习",
+        "早上好",
+    ],
+    IntentCategory.FEEDBACK: [
+        "讲得非常清楚，终于听懂了，谢谢老师！",
+        "这个学习计划很实用，好评",
+        "步骤提示很有启发，我自己做出来了",
+    ],
+    IntentCategory.COMPLAINT: [
+        "讲得太快了我根本听不懂，体验不好",
+        "这套题怎么这么难，学不下去了",
+        "之前给的推荐不适合我的基础",
+    ],
+    IntentCategory.ESCALATION: [
+        "我需要教务老师介入处理课程退换和分班问题",
+        "这个问题太复杂了，帮我升级给教研专家",
+        "我要向班主任反馈学习情况",
+    ],
+    IntentCategory.HUMAN_HANDOFF: [
+        "请帮我转人工老师一对一辅导",
+        "我要找班主任或者真人助教",
+        "转人工教研",
+    ],
 }
 
 _SPECIFIC_INTENTS = {
-    IntentCategory.ORDER_STATUS,
-    IntentCategory.LOGISTICS,
-    IntentCategory.REFUND,
-    IntentCategory.INVOICE,
-    IntentCategory.PAYMENT_ISSUE,
-    IntentCategory.ACCOUNT_SECURITY,
-    IntentCategory.TECHNICAL_LOGIN,
-    IntentCategory.TECHNICAL_CRASH,
+    IntentCategory.CONCEPT_EXPLAIN,
+    IntentCategory.FORMULA_DERIVATION,
+    IntentCategory.PROBLEM_SOLVING,
+    IntentCategory.ERROR_DIAGNOSIS,
+    IntentCategory.SCHEDULE_PLANNING,
+    IntentCategory.WEAKNESS_REVIEW,
+    IntentCategory.EXAM_SYLLABUS,
+    IntentCategory.EXAM_STRATEGY,
+    IntentCategory.COURSE_MATCHING,
+    IntentCategory.LEARNING_PATH,
     IntentCategory.HUMAN_HANDOFF,
 }
 
 _GENERIC_INTENTS = {
-    IntentCategory.QUERY,
-    IntentCategory.BILLING,
-    IntentCategory.TECHNICAL,
-    IntentCategory.ACCOUNT,
+    IntentCategory.KNOWLEDGE_QA,
+    IntentCategory.HOMEWORK_TUTOR,
+    IntentCategory.STUDY_PLAN,
+    IntentCategory.EXAM_CONSULT,
+    IntentCategory.COURSE_RECOMMEND,
     IntentCategory.ESCALATION,
 }
 
 _INTENT_GROUPS: Dict[IntentCategory, IntentCategory] = {
-    IntentCategory.ORDER_STATUS: IntentCategory.QUERY,
-    IntentCategory.LOGISTICS: IntentCategory.QUERY,
-    IntentCategory.REFUND: IntentCategory.BILLING,
-    IntentCategory.INVOICE: IntentCategory.BILLING,
-    IntentCategory.PAYMENT_ISSUE: IntentCategory.BILLING,
-    IntentCategory.ACCOUNT_SECURITY: IntentCategory.ACCOUNT,
-    IntentCategory.TECHNICAL_LOGIN: IntentCategory.TECHNICAL,
-    IntentCategory.TECHNICAL_CRASH: IntentCategory.TECHNICAL,
-    IntentCategory.HUMAN_HANDOFF: IntentCategory.ESCALATION,
+    IntentCategory.CONCEPT_EXPLAIN:    IntentCategory.KNOWLEDGE_QA,
+    IntentCategory.FORMULA_DERIVATION: IntentCategory.KNOWLEDGE_QA,
+    IntentCategory.PROBLEM_SOLVING:    IntentCategory.HOMEWORK_TUTOR,
+    IntentCategory.ERROR_DIAGNOSIS:    IntentCategory.HOMEWORK_TUTOR,
+    IntentCategory.SCHEDULE_PLANNING:  IntentCategory.STUDY_PLAN,
+    IntentCategory.WEAKNESS_REVIEW:    IntentCategory.STUDY_PLAN,
+    IntentCategory.EXAM_SYLLABUS:      IntentCategory.EXAM_CONSULT,
+    IntentCategory.EXAM_STRATEGY:      IntentCategory.EXAM_CONSULT,
+    IntentCategory.COURSE_MATCHING:    IntentCategory.COURSE_RECOMMEND,
+    IntentCategory.LEARNING_PATH:      IntentCategory.COURSE_RECOMMEND,
+    IntentCategory.HUMAN_HANDOFF:      IntentCategory.ESCALATION,
 }
 
-# 紧急关键词
+# 紧急关键词（考前紧急/作业截止/情绪危机）
 _URGENCY_KEYWORDS = {
-    UrgencyLevel.CRITICAL: ["紧急", "emergency", "urgent", "asap", "立刻"],
-    UrgencyLevel.HIGH:     ["今天", "马上", "尽快", "hurry", "now"],
-    UrgencyLevel.MEDIUM:   ["这周", "soon", "快点"],
+    UrgencyLevel.CRITICAL: ["紧急", "马上考试", "明天考试", "崩溃", "受不了", "urgent", "emergency", "立刻转人工"],
+    UrgencyLevel.HIGH:     ["今晚交", "今天截止", "马上", "尽快", "考前", "deadline", "hurry"],
+    UrgencyLevel.MEDIUM:   ["这周", "下周考试", "最近", "soon", "期末"],
 }
+
+# 教育领域实体词典（规则引擎参数提取）
+_SUBJECT_KEYWORDS = [
+    "高等数学", "高数", "线性代数", "线代", "概率论", "数理统计", "离散数学", "数学",
+    "数据结构与算法", "数据结构", "算法", "操作系统", "计算机网络", "计网", "计算机组成原理", "计组",
+    "Python", "Java", "C++", "计算机", "物理", "化学", "生物", "英语", "语文", "政治", "历史", "地理",
+]
+
+_GRADE_KEYWORDS = [
+    "初一", "初二", "初三", "初中", "高一", "高二", "高三", "高中",
+    "大一", "大二", "大三", "大四", "本科", "研究生", "大学", "零基础", "在职",
+]
+
+_EXAM_KEYWORDS = [
+    "考研408", "408", "考研数学一", "考研数学二", "考研数学三", "考研英语", "考研",
+    "高考", "中考", "CET-6", "CET-4", "六级", "四级", "雅思", "托福", "软考", "蓝桥杯", "期末考试", "期末考", "期中考试",
+]
+
+_TOPIC_KEYWORDS = [
+    "导数", "微积分", "定积分", "不定积分", "分部积分", "极限", "泰勒公式", "级数",
+    "矩阵", "特征值", "特征向量", "行列式", "贝叶斯", "正态分布", "随机变量",
+    "动态规划", "二叉树", "红黑树", "图论", "最短路径", "回溯", "链表", "排序",
+    "TCP三次握手", "三次握手", "四次挥手", "HTTP", "HTTPS", "拥塞控制", "子网划分",
+    "虚拟内存", "进程调度", "死锁", "页表", "缓存", "流水线", "中断",
+    "牛顿第二定律", "电磁感应", "动量守恒", "能量守恒", "电路", "立体几何", "圆锥曲线", "函数",
+    "长难句", "阅读理解", "完形填空", "作文", "听力", "虚拟语气", "定语从句",
+]
+
+_DIFFICULTY_KEYWORDS = [
+    "零基础", "入门", "基础薄弱", "基础", "中等", "强化", "进阶", "拔高", "冲刺", "压轴题", "困难",
+]
 
 
 def _cosine(a: List[float], b: List[float]) -> float:
@@ -139,10 +267,10 @@ def _cosine(a: List[float], b: List[float]) -> float:
 
 class IntentRecognizer:
     """
-    端到端意图识别器。
+    知路教育场景端到端意图识别器。
 
-    初始化时不加载任何本地模型，所有 AI 能力通过 Anthropic API 调用。
-    模板 Embedding 在首次请求时懒加载并缓存，后续复用。
+    三路并行/融合（LLM Few-shot + Embedding + 规则模式匹配），
+    同时结合规则引擎提取学科/学段/考试/周期/知识点/难度等结构化参数。
     """
 
     def __init__(
@@ -158,8 +286,6 @@ class IntentRecognizer:
         self.client    = AsyncAnthropic(**kwargs)
         self.model     = model
         self.threshold = confidence_threshold
-        # 本地字符 n-gram 向量始终可用；如果未来客户端暴露 embeddings 资源，
-        # _embed_text 会优先尝试远端向量，否则自动回退本地向量。
         self._embedding_enabled = True
 
         self._tpl_embeddings: Dict[IntentCategory, List[List[float]]] = {}
@@ -175,7 +301,7 @@ class IntentRecognizer:
         history: Optional[List[Dict[str, str]]] = None,
     ) -> IntentResult:
         """
-        识别用户意图。
+        识别学生意图并提取教育结构化实体。
 
         history 格式：[{"role": "user"/"assistant", "content": "..."}]
         """
@@ -187,7 +313,6 @@ class IntentRecognizer:
 
         t0 = time.monotonic()
 
-        # LLM 和 Embedding 并行（Embedding 不可用时跳过）
         llm_task = asyncio.create_task(self._llm_recognize(message, history))
         emb_task = asyncio.create_task(self._embedding_recognize(message)) if self._embedding_enabled else None
         pat      = self._pattern_recognize(message)
@@ -213,7 +338,6 @@ class IntentRecognizer:
             source_scores=source_scores,
         )
 
-        # LRU 缓存
         if len(self._cache) >= 1000:
             for k in list(self._cache)[:500]:
                 del self._cache[k]
@@ -225,8 +349,8 @@ class IntentRecognizer:
         tpls = _TEMPLATES.setdefault(correct, [])
         if message not in tpls:
             tpls.append(message)
-            self._tpl_embeddings.pop(correct, None)  # 下次重新计算
-            self._cache.clear()  # 模板更新后旧缓存可能对应过时结果
+            self._tpl_embeddings.pop(correct, None)
+            self._cache.clear()
             logger.info(f"学习新样本 → {correct.value}: {message[:40]}")
 
     # ── 三路识别策略 ──────────────────────────────────────────────────────────
@@ -236,15 +360,13 @@ class IntentRecognizer:
         message: str,
         history: Optional[List[Dict[str, str]]],
     ) -> Dict[str, Any]:
-        """策略 1：LLM 语义理解（Few-shot + 上下文）。"""
+        """策略 1：LLM Few-shot 语义理解。"""
         message = self._clean_text(message)
-        # 构建 Few-shot 示例
         examples = "\n".join(
-            f'  消息: "{t}" → 意图: {cat.value}'
+            f'  学生消息: "{t}" → 意图: {cat.value}'
             for cat, tpls in _TEMPLATES.items()
-            for t in tpls[:1]  # 每类取 1 条，控制 prompt 长度
+            for t in tpls[:1]
         )
-        # 最近 3 轮对话上下文
         ctx = ""
         if history:
             ctx = "\n最近对话:\n" + "\n".join(
@@ -252,14 +374,19 @@ class IntentRecognizer:
                 for m in history[-3:]
             )
 
-        prompt = f"""你是客服意图分析专家。根据示例判断用户意图，返回 JSON。
-如果用户问题能匹配细粒度业务意图，请优先返回细粒度意图，而不是宽泛大类。
-例如退款优先返回 refund，发票优先返回 invoice，登录故障优先返回 technical_login。
+        prompt = f"""你是「知路教育辅导平台」的意图分析专家。根据示例判断学生消息的核心意图，返回 JSON。
+如果消息能够匹配细粒度教育意图，请优先返回细粒度意图，而不是宽泛大类：
+- 概念/原理解析优先返回 concept_explain，公式推导辨析优先返回 formula_derivation
+- 具体做题引导优先返回 problem_solving，错题诊断批改优先返回 error_diagnosis
+- 日程/周计划规划优先返回 schedule_planning，薄弱点/错题复盘计划优先返回 weakness_review
+- 考纲/题型/分值咨询优先返回 exam_syllabus，备考冲刺策略优先返回 exam_strategy
+- 选课对比匹配优先返回 course_matching，体系化进阶路线优先返回 learning_path
+- 明确要求真人老师/班主任优先返回 human_handoff
 
 示例:
 {examples}
 {ctx}
-用户消息: "{message}"
+学生消息: "{message}"
 
 返回格式（仅 JSON，不要其他文字）:
 {{"intent": "<意图值>", "confidence": <0-1>, "reasoning": "<一句话说明>"}}
@@ -283,7 +410,7 @@ class IntentRecognizer:
                 data["intent"] = IntentCategory.OTHER
             return data
         except Exception as ex:
-            logger.warning(f"LLM 识别失败: {ex}")
+            logger.warning(f"LLM 意图识别失败: {ex}")
             return {"intent": IntentCategory.OTHER, "confidence": 0.0, "reasoning": "LLM 失败", "failed": True}
 
     async def _embedding_recognize(self, message: str) -> Dict[str, Any]:
@@ -304,28 +431,31 @@ class IntentRecognizer:
             return {"intent": IntentCategory.OTHER, "confidence": 0.0}
 
     def _pattern_recognize(self, message: str) -> Dict[str, Any]:
-        """策略 3：关键词模式匹配（同步，零延迟兜底）。"""
+        """策略 3：教育规则关键词模式匹配（同步，零延迟兜底）。"""
         msg = message.lower()
         specific_patterns = {
-            IntentCategory.HUMAN_HANDOFF: ["转人工", "人工客服", "找人工"],
-            IntentCategory.ORDER_STATUS: ["订单状态", "发货了吗", "处理到哪", "order status"],
-            IntentCategory.LOGISTICS: ["物流", "快递", "配送", "运单", "delivery", "shipping"],
-            IntentCategory.REFUND: ["退款", "退货", "refund", "return"],
-            IntentCategory.INVOICE: ["发票", "抬头", "税号", "invoice"],
-            IntentCategory.PAYMENT_ISSUE: ["重复扣款", "多扣", "支付失败", "扣费", "payment failed"],
-            IntentCategory.ACCOUNT_SECURITY: ["被盗", "异常登录", "重置密码", "两步验证", "安全"],
-            IntentCategory.TECHNICAL_LOGIN: ["无法登录", "登录失败", "401", "验证码"],
-            IntentCategory.TECHNICAL_CRASH: ["崩溃", "闪退", "500", "报错", "crash"],
+            IntentCategory.HUMAN_HANDOFF:      ["转人工", "真人老师", "找班主任", "人工助教", "一对一人工", "人工客服"],
+            IntentCategory.FORMULA_DERIVATION: ["推导", "证明公式", "公式怎么来", "公式区别", "推导过程"],
+            IntentCategory.CONCEPT_EXPLAIN:    ["什么是", "怎么理解", "几何意义", "物理意义", "原理是什么", "通俗解释", "区别是什么", "含义"],
+            IntentCategory.ERROR_DIAGNOSIS:    ["哪一步错", "哪里错了", "错因", "批改", "改错", "为什么算错", "错题分析", "答案不对"],
+            IntentCategory.PROBLEM_SOLVING:    ["这道题", "怎么做", "没思路", "解题思路", "提示一下", "一步步", "列方程", "求极值", "作业题"],
+            IntentCategory.WEAKNESS_REVIEW:    ["薄弱点", "错题复盘", "补弱", "艾宾浩斯", "总是错", "老是错", "巩固计划"],
+            IntentCategory.SCHEDULE_PLANNING:  ["学习计划", "复习计划", "时间表", "日程", "周计划", "学习安排", "规划一下", "每天学"],
+            IntentCategory.EXAM_SYLLABUS:      ["考纲", "考试大纲", "分值", "题型", "高频考点", "考哪些科目", "重点章节"],
+            IntentCategory.EXAM_STRATEGY:      ["备考策略", "冲刺阶段", "答题策略", "怎么提分", "刷真题", "时间分配", "备考节奏"],
+            IntentCategory.LEARNING_PATH:      ["学习路线", "进阶路线", "学习路径", "先学什么", "选课顺序", "路线图"],
+            IntentCategory.COURSE_MATCHING:    ["推荐课程", "推荐一门", "推荐个课", "选课", "网课", "刷题课", "提分课", "课程推荐"],
         }
         generic_patterns = {
-            IntentCategory.ESCALATION: ["投诉", "经理", "supervisor"],
-            IntentCategory.COMPLAINT:  ["太差", "糟糕", "horrible", "等了很久"],
-            IntentCategory.QUERY:      ["?", "？", "怎么", "什么", "status"],
-            IntentCategory.REQUEST:    ["帮我", "需要", "please", "help"],
-            IntentCategory.GREETING:   ["你好", "嗨", "hello", "hi"],
-            IntentCategory.BILLING:    ["退款", "扣款", "发票", "refund"],
-            IntentCategory.TECHNICAL:  ["崩溃", "报错", "error", "crash"],
-            IntentCategory.ACCOUNT:    ["密码", "邮箱", "账户", "password"],
+            IntentCategory.ESCALATION:       ["教务", "班主任", "投诉", "退课", "换班", "升级处理"],
+            IntentCategory.COMPLAINT:        ["听不懂", "讲太快", "学不下去", "太难了", "体验差", "不适合"],
+            IntentCategory.FEEDBACK:         ["听懂了", "非常清楚", "很有帮助", "谢谢老师", "好评", "做出来了"],
+            IntentCategory.GREETING:         ["你好", "您好", "嗨", "hello", "hi", "早上好", "老师好"],
+            IntentCategory.KNOWLEDGE_QA:     ["知识点", "概念", "公式", "原理", "讲解", "答疑"],
+            IntentCategory.HOMEWORK_TUTOR:   ["作业", "题目", "辅导", "练习题", "编程题"],
+            IntentCategory.STUDY_PLAN:       ["计划", "规划", "安排", "复盘", "打卡"],
+            IntentCategory.EXAM_CONSULT:     ["考试", "考研", "高考", "六级", "四级", "408", "考点"],
+            IntentCategory.COURSE_RECOMMEND: ["课程", "网课", "教程", "试听", "报班"],
         }
 
         best_cat, best_score = self._best_pattern_match(msg, specific_patterns)
@@ -338,17 +468,22 @@ class IntentRecognizer:
     # ── 投票合并 ──────────────────────────────────────────────────────────────
 
     def _vote(self, llm: Dict, emb: Dict, pat: Dict) -> tuple[IntentCategory, float, Dict[str, float]]:
-        """加权投票。返回最终意图、融合置信度和各路来源得分。"""
+        """三路加权投票，支持规则对宽泛大类的细粒度修正。"""
         source_scores = {
             "llm": float(llm.get("confidence", 0.0) or 0.0),
             "embedding": float(emb.get("confidence", 0.0) or 0.0),
             "pattern": float(pat.get("confidence", 0.0) or 0.0),
         }
         if llm.get("failed"):
-            if emb.get("intent") != IntentCategory.OTHER and emb.get("confidence", 0.0) > 0:
-                return emb["intent"], source_scores["embedding"], source_scores
-            if pat.get("intent") != IntentCategory.OTHER and pat.get("confidence", 0.0) > 0:
-                return pat["intent"], source_scores["pattern"], source_scores
+            pat_intent = pat.get("intent", IntentCategory.OTHER)
+            pat_conf = source_scores["pattern"]
+            emb_intent = emb.get("intent", IntentCategory.OTHER)
+            emb_conf = source_scores["embedding"]
+            # LLM 不可用时，优先采用明确命中的规则细粒度意图，其次回退 Embedding
+            if pat_intent != IntentCategory.OTHER and pat_conf >= 0.5:
+                return pat_intent, pat_conf, source_scores
+            if emb_intent != IntentCategory.OTHER and emb_conf > 0:
+                return emb_intent, emb_conf, source_scores
             return IntentCategory.OTHER, 0.0, source_scores
 
         if self._embedding_enabled:
@@ -372,26 +507,36 @@ class IntentRecognizer:
             return IntentCategory.OTHER, best_score, source_scores
         return best, best_score, source_scores
 
-    # ── 实体提取 ──────────────────────────────────────────────────────────────
+    # ── 教育结构化参数提取（规则引擎）────────────────────────────────────────
 
     def _extract_entities(self, message: str) -> Dict[str, List[str]]:
-        """用规则提取高价值实体，避免每次识别都额外调用 LLM。"""
-        message = self._clean_text(message)
+        """用规则引擎零延迟提取教育领域结构化参数。"""
+        text = self._clean_text(message)
+        lowered = text.lower()
+
+        subjects = [kw for kw in _SUBJECT_KEYWORDS if kw.lower() in lowered]
+        grades = [kw for kw in _GRADE_KEYWORDS if kw.lower() in lowered]
+        exams = [kw for kw in _EXAM_KEYWORDS if kw.lower() in lowered]
+        topics = [kw for kw in _TOPIC_KEYWORDS if kw.lower() in lowered]
+        difficulties = [kw for kw in _DIFFICULTY_KEYWORDS if kw.lower() in lowered]
+        timeframes = re.findall(
+            r"(\d+\s*(?:天|周|个月|月|小时|分钟)|(?:一|两|二|三|四|六|半)(?:天|周|个月|学期|小时)|每天\s*\d+(?:\.\d+)?\s*(?:小时|h)|寒假|暑假|考前|期末|本学期|这周|下周)",
+            text,
+            re.I,
+        )
+
         return {
-            "order_id": self._unique(re.findall(r"(?:订单号?|order(?:_id)?|#)\s*[:：#]?\s*([A-Za-z0-9_-]{4,32})", message, re.I)),
-            "product": [],
-            "date": self._unique(re.findall(r"(今天|明天|昨天|本周|这周|下周|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)", message)),
-            "amount": self._unique(re.findall(r"((?:¥|￥)\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*(?:元|块|rmb|cny|usd|美元))", message, re.I)),
-            "error_code": self._unique(
-                re.findall(r"(?:error(?:_code)?|错误码|状态码|http)\s*[:：#]?\s*([45]\d{2})\b", message, re.I)
-                + re.findall(r"\b([45]\d{2})\b", message)
-            ),
+            "subject": self._unique(subjects),
+            "grade_level": self._unique(grades),
+            "exam_type": self._unique(exams),
+            "topic": self._unique(topics),
+            "timeframe": self._unique(timeframes),
+            "difficulty": self._unique(difficulties),
         }
 
-    # ── 辅助 ──────────────────────────────────────────────────────────────────
+    # ── 辅助方法 ──────────────────────────────────────────────────────────────
 
     async def _load_template_embeddings(self) -> None:
-        """懒加载所有模板的 Embedding（只在首次调用时执行）。"""
         missing = [cat for cat in _TEMPLATES if cat not in self._tpl_embeddings]
         if not missing:
             return
@@ -405,13 +550,6 @@ class IntentRecognizer:
             idx += n
 
     async def _embed_text(self, text: str) -> List[float]:
-        """
-        生成文本向量。
-
-        如果未来接入的官方/兼容客户端提供 embeddings.create，会优先使用远端向量；
-        当前 Anthropic SDK 没有该资源时，退化为字符 n-gram 哈希向量。这样不会因为
-        Embedding 服务缺失导致三路融合中断。
-        """
         embeddings = getattr(self.client, "embeddings", None)
         if embeddings is not None:
             try:
@@ -419,12 +557,10 @@ class IntentRecognizer:
                 return list(resp.data[0].embedding)
             except Exception as ex:
                 logger.warning(f"远端 Embedding 失败，使用本地向量兜底: {ex}")
-
         return self._local_embedding(text)
 
     @staticmethod
     def _local_embedding(text: str, dims: int = 256) -> List[float]:
-        """稳定的字符 n-gram 哈希向量，用于无远端 Embedding 时的语义近似匹配。"""
         normalized = text.lower().strip()
         vec = [0.0] * dims
         tokens = set()
@@ -479,8 +615,7 @@ class IntentRecognizer:
             hits = sum(1 for kw in kws if kw in message)
             if not hits:
                 continue
-            # 单个明确业务关键词就给可用置信度；多个关键词命中时提高置信度。
-            score = min(1.0, 0.5 + 0.25 * (hits - 1))
+            score = min(1.0, 0.55 + 0.2 * (hits - 1))
             if score > best_score:
                 best_score, best_cat = score, cat
         return best_cat, best_score
@@ -491,7 +626,6 @@ class IntentRecognizer:
 
     @staticmethod
     def _clean_text(value: Any) -> str:
-        """移除 Unicode 代理字符，避免 HTTP 客户端编码 prompt 时崩溃。"""
         if value is None:
             return ""
         if not isinstance(value, str):

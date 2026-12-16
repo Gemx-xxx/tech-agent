@@ -1,8 +1,8 @@
 """
-EchoMind Skill 加载器。
+知路教育辅导平台 Skill 加载器。
 
-Skill 是一段可热加载的业务能力说明，用来补充 Agent 的 system prompt。
-它适合放置企业话术、处理流程、合规边界、排障 SOP 等需要运营侧快速调整的规则。
+Skill 是一段可热加载的教育教学能力插件，用来动态补充各教育 Agent 的 system prompt。
+它适合放置知识点讲解范式、苏格拉底作业启发 SOP、学习计划编排规范、考纲咨询边界与选课推荐准则。
 """
 import json
 import logging
@@ -166,8 +166,8 @@ class SkillManager:
         )
 
         return (
-            "以下是当前请求可用的 EchoMind Skills。"
-            "请优先遵循这些业务规则；如果与系统角色冲突，以系统角色和安全边界为准。\n\n"
+            "以下是当前请求可用的知路教育动态 Skills。"
+            "请优先遵循这些教学与合规规范；如果与系统角色冲突，以系统角色和安全边界为准。\n\n"
             + "\n\n".join(blocks)
         )
 
@@ -184,7 +184,7 @@ class SkillManager:
         """在控制台输出醒目的 Skill 加载结果，方便启动和热加载时确认生效状态。"""
         lines = [
             "",
-            "================ EchoMind Skills Loaded ================",
+            "================ ZhiLu Education Skills Loaded ================",
             f"目录: {self.root_dir}",
             f"数量: {len(self._skills)}",
         ]

@@ -1,15 +1,10 @@
 """
-亮点：多轮对话记忆管理
+知路教育辅导平台 —— 分层记忆与多轮连续性管理
 
-三级记忆架构，模拟人类记忆机制：
-  1. 工作记忆（Redis）—— 当前会话的最近 N 条消息，毫秒级读写
-  2. 情景记忆（ChromaDB）—— 跨会话的历史对话，按语义相似度检索
-  3. 用户画像（ChromaDB）—— 从对话中提炼的长期偏好和实体
-
-关键设计：
-  - 上下文构建时三级记忆融合，按重要性 + 时效性排序
-  - 工作记忆超过阈值时自动压缩（LLM 摘要），防止 context 爆炸
-  - 所有 Embedding 通过 Anthropic API 生成，无本地模型
+三级记忆架构（Redis + ChromaDB）：
+  1. 工作记忆（Redis）—— 当前辅导会话的最近 N 条消息，毫秒级读写
+  2. 历史摘要与情景记忆（Redis + ChromaDB）—— 超阈值自动压缩摘要并沉淀跨会话学习记录
+  3. 学生学情画像（ChromaDB）—— 提炼并持续更新年级、目标考试、薄弱知识点、已掌握主题与学习偏好
 """
 import hashlib
 import asyncio
@@ -65,7 +60,7 @@ class MemoryContext:
         if self.relevant_history:
             parts.append("[相关历史]\n" + "\n".join(f"- {self._clean(h)}" for h in self.relevant_history[:3]))
         if self.user_profile:
-            parts.append(f"[用户画像]\n{json.dumps(self.user_profile, ensure_ascii=True)}")
+            parts.append(f"[学生学情画像]\n{json.dumps(self.user_profile, ensure_ascii=False)}")
         if self.recent_messages:
             parts.append("[最近对话]")
             for m in self.recent_messages[-8:]:
@@ -174,14 +169,23 @@ class MemoryManager:
 
         text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in messages[-10:]))
         profile_ctx = json.dumps(current_profile, ensure_ascii=False) if current_profile else "{}"
-        prompt = f"""从以下对话和已有用户画像中提炼或更新用户偏好和关键实体，返回 JSON。
+        prompt = f"""你是知路教育平台的学情画像分析器。请从以下辅导对话和已有学情画像中提炼或增量更新学生的长期学习画像，返回 JSON。
 对话:
 {text}
 
-已有画像:
+已有学情画像:
 {profile_ctx}
 
-返回格式: {{"preferences": ["..."], "entities": {{"产品": [], "问题类型": []}}}}"""
+返回格式（仅 JSON，不要其他文字）:
+{{
+  "grade_level": "学段或年级，如 高二 / 大一 / 考研",
+  "target_exam": "目标考试，如 考研408 / 考研数学二 / CET-6 / 高考",
+  "subjects": ["关注学科"],
+  "weak_points": ["薄弱知识点或高频错因"],
+  "mastered_topics": ["已理解或掌握的知识点"],
+  "available_time": "每日或每周可用学习时间",
+  "learning_preferences": ["学习偏好，如 喜欢类比讲解 / 需要分步启发"]
+}}"""
         prompt = self._safe_text(prompt)
 
         try:
@@ -270,7 +274,9 @@ class MemoryManager:
 
         # LLM 摘要
         text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in to_compress))
-        prompt = self._safe_text(f"用 2-3 句话总结以下对话的关键信息：\n{text}")
+        prompt = self._safe_text(
+            f"用 2-3 句话总结以下教育辅导对话的关键学情（包含学科、提问主题、薄弱点、错题卡点及已达成的计划/结论）：\n{text}"
+        )
         try:
             resp = await self._client.messages.create(
                 model=self._model, max_tokens=256, temperature=0.0,
@@ -451,8 +457,8 @@ class MemoryManager:
             return old_summary[: self.SUMMARY_MAX_CHARS]
 
         prompt = self._safe_text(
-            f"""你是对话摘要器。请把下面两段摘要合并为一段不超过 {self.SUMMARY_MAX_CHARS} 个中文字符的摘要。
-保留：用户偏好、关键实体、待办事项、约束条件、未解决问题。
+            f"""你是教育辅导对话摘要器。请把下面两段学习摘要合并为一段不超过 {self.SUMMARY_MAX_CHARS} 个中文字符的摘要。
+保留：学生年级/目标考试、薄弱知识点、作业错因、已制定的学习计划约束与未完成问题。
 只输出摘要正文，不要编号，不要解释。
 
 旧摘要:
