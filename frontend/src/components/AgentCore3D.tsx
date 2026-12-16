@@ -23,10 +23,13 @@ interface NodeMeta {
 }
 
 const AGENT_NODES: NodeMeta[] = [
-  { key: "general", label: "General", color: "#38bdf8", angle: 0.4, radius: 4.1, yOffset: 0.9 },
-  { key: "technical", label: "Technical", color: "#818cf8", angle: 1.95, radius: 4.35, yOffset: -0.65 },
-  { key: "billing", label: "Billing", color: "#34d399", angle: 3.55, radius: 4.0, yOffset: 0.75 },
-  { key: "escalation", label: "Escalation", color: "#fb7185", angle: 5.1, radius: 4.25, yOffset: -0.8 },
+  { key: "general", label: "导诊 General", color: "#38bdf8", angle: 0.0, radius: 4.2, yOffset: 0.9 },
+  { key: "knowledge_qa", label: "答疑 QA", color: "#818cf8", angle: 0.9, radius: 4.35, yOffset: -0.45 },
+  { key: "homework_tutor", label: "作业 Tutor", color: "#34d399", angle: 1.8, radius: 4.15, yOffset: 0.75 },
+  { key: "study_plan", label: "计划 Plan", color: "#fbbf24", angle: 2.7, radius: 4.3, yOffset: -0.75 },
+  { key: "exam_consult", label: "考纲 Exam", color: "#c084fc", angle: 3.6, radius: 4.1, yOffset: 0.65 },
+  { key: "course_recommend", label: "选课 Course", color: "#2dd4bf", angle: 4.5, radius: 4.35, yOffset: -0.5 },
+  { key: "escalation", label: "班主任 Handoff", color: "#fb7185", angle: 5.4, radius: 4.15, yOffset: 0.45 },
 ];
 
 interface HudPos {

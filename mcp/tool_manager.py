@@ -1,16 +1,13 @@
 """
-亮点：MCP 工具调用框架
+知路教育辅导平台 —— MCP 工具调用框架与 RAG 高可用治理
 
-核心问题：工具调用出错（检索不全、召回不好）怎么优化？
-
-本模块的答案：
-  1. 查询改写（Query Rewriting）—— 用 LLM 把用户原始问题扩写成多个角度的子查询，
-     再合并去重，解决"召回不全"问题。
-  2. 结果重排（Reranking）—— 对召回结果用 LLM 打分，按相关性重新排序，
-     解决"召回不好/排序差"问题。
-  3. 熔断器（Circuit Breaker）—— 连续失败超阈值时自动断开，防止雪崩。
-  4. 结果缓存（TTL Cache）—— 相同参数直接返回缓存，减少重复调用。
-  5. 降级策略（Fallback）—— 工具不可用时返回有意义的降级结果。
+核心治理链路：
+  1. 查询改写（Query Rewrite）—— 将学生口语化提问改写为教材术语/考点多角度子查询
+  2. 多路召回（Multi-path Recall）—— 结合分层知识库进行并行向量+词法混合召回并去重
+  3. LLM 重排（LLM Rerank）—— 对多路召回片段按教学相关性精准重排取 Top-K
+  4. 熔断器（Circuit Breaker）—— CLOSED → OPEN → HALF_OPEN 三态熔断防雪崩
+  5. 超时控制与结果缓存（Timeout + TTL Cache）—— 降低延迟并避免外部依赖拖垮主链路
+  6. 降级策略（Fallback）—— 工具失败/熔断/超时时返回可控降级结果
 """
 import asyncio
 import hashlib
@@ -45,7 +42,8 @@ class ToolResult:
     error:          Optional[str] = None
     cached:         bool = False
     latency_ms:     float = 0.0
-    reranked:       bool = False   # 是否经过重排
+    reranked:       bool = False
+    rewritten_queries: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -54,6 +52,7 @@ class ToolStats:
     total:              int = 0
     success:            int = 0
     failed:             int = 0
+    cache_hits:         int = 0
     total_latency_ms:   float = 0.0
     consecutive_fails:  int = 0
 
@@ -65,17 +64,15 @@ class ToolStats:
     def avg_latency_ms(self) -> float:
         return self.total_latency_ms / self.total if self.total else 0.0
 
+    @property
+    def cache_hit_rate(self) -> float:
+        return self.cache_hits / self.total if self.total else 0.0
+
 
 # ── 熔断器 ────────────────────────────────────────────────────────────────────
 
 class CircuitBreaker:
-    """
-    三态熔断器：CLOSED → OPEN → HALF_OPEN → CLOSED
-
-    连续失败 failure_threshold 次后打开；
-    打开 recovery_s 秒后进入 HALF_OPEN 探测；
-    探测成功则关闭，失败则重新打开。
-    """
+    """三态熔断器：CLOSED → OPEN → HALF_OPEN → CLOSED。"""
 
     def __init__(self, failure_threshold: int = 5, recovery_s: float = 60.0):
         self.threshold   = failure_threshold
@@ -92,7 +89,7 @@ class CircuitBreaker:
                 self.state = CircuitState.HALF_OPEN
                 return True
             return False
-        return True  # HALF_OPEN：放行一次探测
+        return True
 
     def record_success(self) -> None:
         self.fail_count = 0
@@ -110,29 +107,23 @@ class CircuitBreaker:
 
 @dataclass
 class Tool:
-    name:        str
-    description: str
-    handler:     Callable                    # async (params, context) -> Any
-    schema:      Dict[str, Any]              # JSON Schema
-    cache_ttl:   float = 0.0                 # 0 = 不缓存
-    timeout_s:   float = 30.0
-    supports_rerank: bool = False            # 是否支持结果重排
-    fallback:    Optional[Callable] = None    # sync/async (params, context, error) -> Any
+    name:            str
+    description:     str
+    handler:         Callable
+    schema:          Dict[str, Any]
+    cache_ttl:       float = 0.0
+    timeout_s:       float = 30.0
+    supports_rerank: bool = False
+    fallback:        Optional[Callable] = None
 
-    # 运行时状态（不参与构造）
-    stats:   ToolStats    = field(default_factory=ToolStats, init=False)
+    stats:   ToolStats      = field(default_factory=ToolStats, init=False)
     breaker: CircuitBreaker = field(default_factory=CircuitBreaker, init=False)
 
 
 # ── MCP 工具管理器 ────────────────────────────────────────────────────────────
 
 class MCPToolManager:
-    """
-    MCP 工具调用框架。
-
-    核心优化链路（针对检索类工具）：
-      用户查询 → 查询改写（多角度子查询）→ 并行召回 → 结果重排 → 返回 Top-K
-    """
+    """MCP 工具调用框架与教育检索优化引擎。"""
 
     def __init__(self, api_key: str, base_url: Optional[str] = None, model: str = "claude-3-5-sonnet-20241022"):
         kwargs: Dict[str, Any] = {"api_key": api_key}
@@ -141,9 +132,7 @@ class MCPToolManager:
         self._client = AsyncAnthropic(**kwargs)
         self._model  = model
         self._tools: Dict[str, Tool] = {}
-        self._cache: Dict[str, tuple] = {}   # key → (result, expire_at, reranked)
-
-    # ── 注册 / 注销 ───────────────────────────────────────────────────────────
+        self._cache: Dict[str, tuple] = {}
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -152,8 +141,6 @@ class MCPToolManager:
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
 
-    # ── 核心调用 ──────────────────────────────────────────────────────────────
-
     async def call(
         self,
         name: str,
@@ -161,7 +148,7 @@ class MCPToolManager:
         context: Optional[Dict[str, Any]] = None,
         *,
         use_cache: bool = True,
-        rerank_top_k: int = 0,          # >0 时对结果重排，取 Top-K
+        rerank_top_k: int = 0,
     ) -> ToolResult:
         """
         调用工具，完整执行链：
@@ -173,13 +160,13 @@ class MCPToolManager:
 
         cache_rerank_top_k = rerank_top_k if rerank_top_k > 0 and tool.supports_rerank else 0
 
-        # 缓存命中
         if use_cache and tool.cache_ttl > 0:
             cached = self._get_cache(name, params, cache_rerank_top_k)
             if cached is not None:
                 cached_data, cached_reranked = cached
                 tool.stats.total += 1
                 tool.stats.success += 1
+                tool.stats.cache_hits += 1
                 return ToolResult(
                     success=True,
                     data=cached_data,
@@ -188,7 +175,6 @@ class MCPToolManager:
                     reranked=cached_reranked,
                 )
 
-        # 熔断检查
         if not tool.breaker.allow():
             error = f"工具熔断中: {name}，请稍后重试"
             return await self._fallback_result(tool, params, context, error)
@@ -196,7 +182,6 @@ class MCPToolManager:
         t0 = time.monotonic()
         tool.stats.total += 1
         try:
-            # 参数校验（根据 JSON Schema 的 required 和 properties.type）
             self._validate_params(tool, params)
 
             data = await asyncio.wait_for(self._run_handler(tool, params, context), timeout=tool.timeout_s)
@@ -207,18 +192,21 @@ class MCPToolManager:
             tool.stats.total_latency_ms += latency
             tool.breaker.record_success()
 
-            # 重排（针对返回列表的检索工具）
             reranked = False
             if rerank_top_k > 0 and tool.supports_rerank and isinstance(data, list):
                 query = params.get("query", "")
                 data, reranked = await self._rerank(query, data, rerank_top_k), True
 
-            # 写缓存：缓存最终返回结果，避免下次命中未重排的原始结果。
             if tool.cache_ttl > 0:
                 self._set_cache(name, params, data, tool.cache_ttl, cache_rerank_top_k, reranked)
 
-            return ToolResult(success=True, data=data, tool_name=name,
-                              latency_ms=latency, reranked=reranked)
+            return ToolResult(
+                success=True,
+                data=data,
+                tool_name=name,
+                latency_ms=latency,
+                reranked=reranked,
+            )
 
         except asyncio.TimeoutError:
             tool.stats.failed += 1
@@ -241,7 +229,6 @@ class MCPToolManager:
         context: Optional[Dict[str, Any]],
         error: str,
     ) -> ToolResult:
-        """工具不可用时返回降级结果，而不是把空错误直接暴露给调用方。"""
         if tool.fallback is None:
             return ToolResult(success=False, data=None, tool_name=tool.name, error=error)
         try:
@@ -264,12 +251,6 @@ class MCPToolManager:
         params: Dict[str, Any],
         context: Optional[Dict[str, Any]],
     ) -> Any:
-        """
-        执行工具 handler。
-
-        优先支持 async handler；如果历史工具仍是同步函数，则放入线程池执行，
-        避免阻塞事件循环。
-        """
         if inspect.iscoroutinefunction(tool.handler):
             return await tool.handler(params, context)
         result = await asyncio.to_thread(tool.handler, params, context)
@@ -277,34 +258,31 @@ class MCPToolManager:
             return await result
         return result
 
-    # ── 查询改写（解决召回不全）────────────────────────────────────────────────
+    # ── 教育口语化查询改写（Query Rewrite）────────────────────────────────────
 
     async def rewrite_query(self, query: str, n: int = 3) -> List[str]:
         """
-        用 LLM 将原始查询改写为 n 个不同角度的子查询。
-
-        目的：单一查询往往只能召回某一角度的文档，
-        多角度子查询并行检索后合并，显著提升召回率。
+        将学生的口语化提问改写为 n 个规范的教材术语/考点检索子查询。
 
         示例：
-          原始: "退款流程"
-          改写: ["如何申请退款", "退款需要多少天", "退款政策是什么"]
+          原始: "高数求极值老是忘看定义域怎么办"
+          改写: ["导数 极值判定 定义域 易错点", "高等数学 驻点 极大值 极小值", "极值作业题高频错因"]
         """
-        prompt = f"""将以下用户查询改写为 {n} 个不同角度的搜索子查询，用于检索知识库。
-要求：每个子查询角度不同，覆盖原始问题的不同方面。
-原始查询: "{query}"
-返回 JSON 数组，例如: ["子查询1", "子查询2", "子查询3"]"""
+        prompt = f"""你是在线教育知识库检索优化专家。请将下面学生的口语化提问改写为 {n} 个规范的检索子查询，用于匹配教材知识点、作业错因库、考纲指南和课程目录。
+要求：补全学科术语与规范概念，每个子查询覆盖不同检索角度，尽量精炼。
+原始提问: "{query}"
+仅返回 JSON 字符串数组，例如: ["子查询1", "子查询2", "子查询3"]"""
         prompt = self._clean_text(prompt)
         try:
             resp = await self._client.messages.create(
-                model=self._model, max_tokens=256, temperature=0.3,
+                model=self._model, max_tokens=256, temperature=0.2,
                 messages=[{"role": "user", "content": prompt}],
             )
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1
             queries = json.loads(raw[s:e])
-            # 原始查询也保留，去重
-            return list(dict.fromkeys([query] + queries))
+            cleaned = [str(q).strip() for q in queries if str(q).strip()]
+            return list(dict.fromkeys([query] + cleaned))
         except Exception as ex:
             logger.warning(f"查询改写失败，使用原始查询: {ex}")
             return [query]
@@ -315,62 +293,74 @@ class MCPToolManager:
         query: str,
         top_k: int = 5,
         context: Optional[Dict[str, Any]] = None,
+        layer: Optional[str] = None,
+        subject: Optional[str] = None,
     ) -> ToolResult:
         """
-        完整的检索优化链路：查询改写 → 并行召回 → 去重 → 重排 → Top-K
-
-        这是解决"检索不全、召回不好"的完整方案。
+        完整教育 RAG 检索优化链路：
+          查询改写 → 分层多路并行召回 → 去重 → LLM 重排 → Top-K
         """
-        # 1. 查询改写：生成多角度子查询
         sub_queries = await self.rewrite_query(query, n=3)
-        logger.info(f"查询改写: {query!r} → {sub_queries}")
+        logger.info(f"教育查询改写: {query!r} → {sub_queries} (layer={layer}, subject={subject})")
 
-        # 2. 并行召回：所有子查询同时检索
         recall_k = max(top_k, 5)
-        tasks = [
-            self.call(tool_name, {"query": q, "top_k": recall_k}, context, use_cache=True)
-            for q in sub_queries
-        ]
+        tasks = []
+        for q in sub_queries:
+            params: Dict[str, Any] = {"query": q, "top_k": recall_k}
+            if layer:
+                params["layer"] = layer
+            if subject:
+                params["subject"] = subject
+            tasks.append(self.call(tool_name, params, context, use_cache=True))
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 3. 合并去重（按内容哈希去重）
         seen, merged = set(), []
         for r in results:
             if isinstance(r, ToolResult) and r.success and isinstance(r.data, list):
                 for item in r.data:
-                    key = hashlib.md5(str(item).encode()).hexdigest()
+                    if isinstance(item, dict):
+                        dedup_basis = f"{item.get('layer', '')}|{item.get('title', '')}|{str(item.get('content', ''))[:100]}"
+                    else:
+                        dedup_basis = str(item)
+                    key = hashlib.md5(dedup_basis.encode("utf-8")).hexdigest()
                     if key not in seen:
                         seen.add(key)
                         merged.append(item)
 
         if not merged:
-            return ToolResult(success=False, data=[], tool_name=tool_name, error="所有子查询均无结果")
+            return ToolResult(
+                success=False,
+                data=[],
+                tool_name=tool_name,
+                error="所有子查询均无结果",
+                rewritten_queries=sub_queries,
+            )
 
-        # 4. 重排：用 LLM 对合并结果按相关性打分，取 Top-K
         reranked = await self._rerank(query, merged, top_k)
-        return ToolResult(success=True, data=reranked, tool_name=tool_name, reranked=True)
+        return ToolResult(
+            success=True,
+            data=reranked,
+            tool_name=tool_name,
+            reranked=True,
+            rewritten_queries=sub_queries,
+        )
 
-    # ── 结果重排（解决召回不好）──────────────────────────────────────────────
+    # ── 结果重排（LLM Rerank）────────────────────────────────────────────────
 
     async def _rerank(self, query: str, items: List[Any], top_k: int) -> List[Any]:
-        """
-        用 LLM 对召回结果重新打分排序。
-
-        解决问题：向量检索的相似度分数不等于"对用户有用"，
-        LLM 能理解语义相关性，重排后 Top-K 质量显著提升。
-        """
         if len(items) <= top_k:
             return items
 
-        # 将结果序列化为文本供 LLM 评分
-        items_text = "\n".join(f"{i}. {json.dumps(item, ensure_ascii=False)[:200]}"
-                               for i, item in enumerate(items))
-        prompt = f"""根据用户查询，对以下检索结果按相关性打分（0-10），返回 JSON 数组。
-用户查询: "{query}"
-检索结果:
+        items_text = "\n".join(
+            f"{i}. {json.dumps(item, ensure_ascii=False)[:220]}"
+            for i, item in enumerate(items)
+        )
+        prompt = f"""你是教育知识检索重排专家。根据学生提问，对以下召回的知识片段按教学相关性降序排列，返回索引 JSON 数组。
+学生提问: "{query}"
+召回片段:
 {items_text}
 
-返回格式（按相关性降序排列的索引列表）: [最相关的索引, ..., 最不相关的索引]
+返回格式（按相关性从高到低排列的索引列表）: [最相关的索引, ..., 最不相关的索引]
 只返回 JSON 数组，不要其他文字。"""
         prompt = self._clean_text(prompt)
 
@@ -382,8 +372,10 @@ class MCPToolManager:
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1
             order: List[int] = json.loads(raw[s:e])
-            reranked = [items[i] for i in order if 0 <= i < len(items)]
-            return reranked[:top_k]
+            reranked = [items[i] for i in order if isinstance(i, int) and 0 <= i < len(items)]
+            if reranked:
+                return reranked[:top_k]
+            return items[:top_k]
         except Exception as ex:
             logger.warning(f"重排失败，返回原始顺序: {ex}")
             return items[:top_k]
@@ -392,7 +384,7 @@ class MCPToolManager:
 
     def _cache_key(self, name: str, params: Dict, rerank_top_k: int = 0) -> str:
         payload = {"params": params, "rerank_top_k": rerank_top_k}
-        return f"{name}:{hashlib.md5(json.dumps(payload, sort_keys=True).encode()).hexdigest()}"
+        return f"{name}:{hashlib.md5(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()}"
 
     def _get_cache(self, name: str, params: Dict, rerank_top_k: int = 0) -> Optional[Tuple[Any, bool]]:
         key = self._cache_key(name, params, rerank_top_k)
@@ -413,7 +405,6 @@ class MCPToolManager:
         reranked: bool = False,
     ) -> None:
         if len(self._cache) >= 5000:
-            # 清掉最旧的 1/4
             for k in list(self._cache)[:1250]:
                 del self._cache[k]
         self._cache[self._cache_key(name, params, rerank_top_k)] = (data, time.monotonic() + ttl, reranked)
@@ -423,17 +414,16 @@ class MCPToolManager:
     _TYPE_MAP = {"string": str, "number": (int, float), "integer": int, "boolean": bool, "array": list, "object": dict}
 
     def _validate_params(self, tool: Tool, params: Dict[str, Any]) -> None:
-        """根据工具的 JSON Schema 校验参数，不合法时抛出 ValueError。"""
         schema = tool.schema
         required = schema.get("required", [])
         properties = schema.get("properties", {})
 
-        for field in required:
-            if field not in params:
-                raise ValueError(f"工具 {tool.name} 缺少必需参数: {field}")
+        for field_name in required:
+            if field_name not in params:
+                raise ValueError(f"工具 {tool.name} 缺少必需参数: {field_name}")
 
         for key, value in params.items():
-            if key in properties:
+            if key in properties and value is not None:
                 expected_type = properties[key].get("type")
                 if expected_type and expected_type in self._TYPE_MAP:
                     if not isinstance(value, self._TYPE_MAP[expected_type]):
@@ -443,7 +433,6 @@ class MCPToolManager:
 
     @staticmethod
     def _clean_text(value: Any) -> str:
-        """移除 Unicode 代理字符，避免 LLM 请求编码失败。"""
         if value is None:
             return ""
         if not isinstance(value, str):
@@ -458,7 +447,11 @@ class MCPToolManager:
                 "total": t.stats.total,
                 "success_rate": round(t.stats.success_rate, 3),
                 "avg_latency_ms": round(t.stats.avg_latency_ms, 1),
+                "avg_ms": round(t.stats.avg_latency_ms, 1),
+                "cache_hits": t.stats.cache_hits,
+                "cache_hit_rate": round(t.stats.cache_hit_rate, 3),
                 "consecutive_fails": t.stats.consecutive_fails,
+                "consecutive_failures": t.stats.consecutive_fails,
                 "circuit_state": t.breaker.state.value,
             }
             for name, t in self._tools.items()

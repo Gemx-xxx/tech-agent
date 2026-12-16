@@ -1,4 +1,12 @@
-export type AgentKey = "general" | "technical" | "billing" | "escalation" | string;
+export type AgentKey =
+  | "general"
+  | "knowledge_qa"
+  | "homework_tutor"
+  | "study_plan"
+  | "exam_consult"
+  | "course_recommend"
+  | "escalation"
+  | string;
 
 export interface AgentStat {
   total: number;

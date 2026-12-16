@@ -63,10 +63,10 @@ export function App() {
             </div>
             <div>
               <div className="font-display" style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.02em" }}>
-                EchoMind <span style={{ color: "#38bdf8" }}>3D Studio</span>
+                知路 ZhiLu <span style={{ color: "#38bdf8" }}>3D Studio</span>
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                多 Agent 智能客服中枢 · WebGL 神经拓扑可视化
+                多 Agent 智能教育辅导平台 · WebGL 神经拓扑可视化
               </div>
             </div>
           </div>

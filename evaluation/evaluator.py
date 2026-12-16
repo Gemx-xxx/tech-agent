@@ -1,33 +1,24 @@
 """
-亮点：端到端 Agent 评测框架
+知路教育辅导平台 —— 端到端 LLM-as-Judge 自动化评测与回归检测闭环
 
-核心问题：如何评测端到端 Agent？
-
-评测维度：
-  1. 意图识别准确率 —— 预测意图 vs 标注意图，计算 Accuracy / F1
-  2. 响应质量评分 —— 用 LLM 作为评判者（LLM-as-Judge），
-     从相关性、准确性、完整性、有用性四个维度打分
-  3. 端到端对话评测 —— 模拟完整多轮对话，评估整体体验
-  4. 回归测试 —— 与历史基线对比，防止性能退化
-
-LLM-as-Judge 是评测 Agent 质量的关键技术：
-  人工标注成本高、主观性强；用 LLM 评判可以规模化、可重复。
+核心能力：
+  1. 意图识别评测 —— 计算 Accuracy / Macro-F1 / Per-Class Precision & Recall
+  2. LLM-as-Judge 教育辅导质量评判 —— 从相关性、学科准确性、教学完整性、启发有用性四维打分，并换算 5 分制综合分（score_5）
+  3. 内置 120 条在线教育评测集 —— 100 条多元教育意图用例 + 20 条单轮/多轮辅导对话用例
+  4. 基线持久化与回归检测 —— 与历史基线对比，发现退化 > 5% 的指标并输出可执行优化建议
 """
-import asyncio
 import json
 import logging
 import pathlib
 import statistics
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from anthropic import AsyncAnthropic
 
+from core.intent_recognizer import IntentRecognizer
 from core.llm_utils import extract_text_content
-
-from core.intent_recognizer import IntentCategory, IntentRecognizer
 
 logger = logging.getLogger(__name__)
 
@@ -36,75 +27,69 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class IntentTestCase:
-    message:          str
-    expected_intent:  str
-    context:          Optional[Dict[str, Any]] = None
+    message:         str
+    expected_intent: str
+    context:         Optional[Dict[str, Any]] = None
 
 
 @dataclass
 class QualityScores:
-    """LLM-as-Judge 评分结果。"""
-    relevance:    float   # 相关性：回答是否针对问题
-    accuracy:     float   # 准确性：信息是否正确
-    completeness: float   # 完整性：是否完整解决问题
-    helpfulness:  float   # 有用性：用户是否能据此行动
+    """LLM-as-Judge 教育辅导评分结果（0-1，同时提供 5 分制换算）。"""
+    relevance:    float
+    accuracy:     float
+    completeness: float
+    helpfulness:  float
     judge_failed: bool = False
-    error: Optional[str] = None
+    error:        Optional[str] = None
 
     @property
     def overall(self) -> float:
         return statistics.mean([self.relevance, self.accuracy, self.completeness, self.helpfulness])
 
+    @property
+    def score_5(self) -> float:
+        return round(self.overall * 5.0, 2)
+
 
 @dataclass
 class EvalResult:
-    test_id:    str
-    passed:     bool
-    scores:     Dict[str, float]
-    detail:     str = ""
-    metadata:   Dict[str, Any] = field(default_factory=dict)
+    test_id:  str
+    passed:   bool
+    scores:   Dict[str, float]
+    detail:   str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class EvalReport:
-    """评测报告。"""
-    timestamp:        str
-    total:            int
-    passed:           int
-    pass_rate:        float
-    avg_scores:       Dict[str, float]
-    regressions:      List[str]          # 相比基线退化的指标
-    recommendations:  List[str]
-    results:          List[EvalResult]
+    timestamp:       str
+    total:           int
+    passed:          int
+    pass_rate:       float
+    avg_scores:      Dict[str, float]
+    regressions:     List[str]
+    recommendations: List[str]
+    results:         List[EvalResult]
 
 
 # ── LLM-as-Judge ─────────────────────────────────────────────────────────────
 
 class LLMJudge:
-    """
-    用 LLM 评判 Agent 响应质量。
+    """面向在线教育辅导场景的 LLM-as-Judge 评判器。"""
 
-    为什么用 LLM 而不是人工？
-    - 可规模化：数千条测试用例自动评测
-    - 可重复：相同输入得到稳定评分
-    - 多维度：同时评估相关性、准确性等多个维度
+    JUDGE_PROMPT = """你是在线教育教研与辅导质量评估专家。请对以下 AI 导师的回复进行客观评分。
 
-    注意：LLM Judge 本身也有偏差，建议定期用人工标注校准。
-    """
-
-    JUDGE_PROMPT = """你是一个客服质量评估专家。请对以下客服响应进行评分。
-
-用户问题: {question}
-Agent 响应: {response}
+学生提问: {question}
+AI 导师回复: {response}
 {context_section}
 
 请从以下四个维度评分（0.0-1.0），返回 JSON：
-- relevance: 响应是否直接针对用户问题（0=完全无关，1=完全相关）
-- accuracy: 信息是否准确无误（0=明显错误，1=完全正确）
-- completeness: 是否完整解决了用户需求（0=完全没解决，1=完全解决）
-- helpfulness: 用户能否据此采取行动（0=毫无帮助，1=非常有帮助）
+- relevance: 是否紧扣学生提问的学科、知识点或学习目标（0=完全跑题，1=高度契合）
+- accuracy: 学科概念、公式、考纲信息或逻辑推导是否准确无误（0=存在明显学科错误，1=严谨准确）
+- completeness: 是否完整回应了诉求（如答疑含易错点、作业含分步启发而非盲目代写、计划含可执行阶段与复盘）
+- helpfulness: 对学生实际学习/提分/理解是否具有清晰可操作的启发价值
 
-只返回 JSON，例如: {{"relevance": 0.9, "accuracy": 0.8, "completeness": 0.7, "helpfulness": 0.85}}"""
+只返回 JSON，例如: {{"relevance": 0.9, "accuracy": 0.88, "completeness": 0.82, "helpfulness": 0.86}}"""
 
     def __init__(self, client: AsyncAnthropic, model: str):
         self._client = client
@@ -116,7 +101,7 @@ Agent 响应: {response}
         response: str,
         context: Optional[str] = None,
     ) -> QualityScores:
-        ctx_section = f"背景信息: {context}" if context else ""
+        ctx_section = f"对话上下文: {context}" if context else ""
         prompt = self.JUDGE_PROMPT.format(
             question=question,
             response=response,
@@ -147,7 +132,6 @@ Agent 响应: {response}
 
     @staticmethod
     def _clean_text(value: Any) -> str:
-        """移除 Unicode 代理字符，避免 LLM 请求编码失败。"""
         if value is None:
             return ""
         if not isinstance(value, str):
@@ -158,7 +142,7 @@ Agent 响应: {response}
 # ── 意图识别评测 ──────────────────────────────────────────────────────────────
 
 class IntentEvaluator:
-    """评测意图识别的准确率和 F1。"""
+    """评测教育意图识别准确率与 Macro-F1。"""
 
     def __init__(self, recognizer: IntentRecognizer):
         self._recognizer = recognizer
@@ -180,11 +164,9 @@ class IntentEvaluator:
                 "reasoning": result.reasoning,
             })
 
-        # 纯 Python 计算指标
         correct = sum(p == g for p, g in zip(predictions, ground_truth))
         accuracy = correct / len(predictions) if predictions else 0.0
 
-        # 每类 F1
         labels = sorted(set(ground_truth + predictions))
         per_class: Dict[str, Dict[str, float]] = {}
         for label in labels:
@@ -199,29 +181,20 @@ class IntentEvaluator:
         macro_f1 = statistics.mean(v["f1"] for v in per_class.values()) if per_class else 0.0
 
         return {
-            "accuracy":   round(accuracy, 4),
-            "macro_f1":   round(macro_f1, 4),
-            "per_class":  per_class,
-            "total":      len(cases),
-            "correct":    correct,
-            "cases":      case_details,
+            "accuracy":  round(accuracy, 4),
+            "macro_f1":  round(macro_f1, 4),
+            "per_class": per_class,
+            "total":     len(cases),
+            "correct":   correct,
+            "cases":     case_details,
         }
 
 
 # ── 端到端评测器 ──────────────────────────────────────────────────────────────
 
 class EndToEndEvaluator:
-    """
-    端到端 Agent 评测。
+    """端到端教育 Agent 自动化评测与基线回归检测器。"""
 
-    评测流程：
-      1. 运行意图识别评测（准确率/F1）
-      2. 运行对话质量评测（LLM-as-Judge）
-      3. 与历史基线对比（回归检测）
-      4. 生成可操作的优化建议
-    """
-
-    # 质量及格线
     PASS_THRESHOLD = 0.75
 
     def __init__(
@@ -242,28 +215,19 @@ class EndToEndEvaluator:
         self._judge            = LLMJudge(client, model)
         self._intent_evaluator = IntentEvaluator(recognizer)
         self._history:         List[EvalReport] = []
-        self._baseline_path = pathlib.Path(baseline_path) if baseline_path else None
+        self._baseline_path    = pathlib.Path(baseline_path) if baseline_path else None
         self._baseline: Optional[EvalReport] = self._load_baseline()
 
     async def run(
         self,
-        intent_cases:    Optional[List[IntentTestCase]] = None,
-        dialog_cases:    Optional[List[Dict[str, Any]]] = None,
+        intent_cases: Optional[List[IntentTestCase]] = None,
+        dialog_cases: Optional[List[Dict[str, Any]]] = None,
     ) -> EvalReport:
-        """
-        运行完整评测。
-
-        intent_cases: 意图识别测试用例
-        dialog_cases:
-          - 单轮: [{"question": "..."}]
-          - 多轮: [{"turns": ["第一轮", "第二轮", ...]}]
-        """
         results: List[EvalResult] = []
         all_scores: Dict[str, List[float]] = {
-            "relevance": [], "accuracy": [], "completeness": [], "helpfulness": []
+            "relevance": [], "accuracy": [], "completeness": [], "helpfulness": [], "score_5": [],
         }
 
-        # 1. 意图识别评测
         intent_metrics: Dict[str, Any] = {}
         if intent_cases:
             intent_metrics = await self._intent_evaluator.evaluate(intent_cases)
@@ -272,7 +236,7 @@ class EndToEndEvaluator:
                 test_id="intent_recognition",
                 passed=passed,
                 scores={"accuracy": intent_metrics["accuracy"], "macro_f1": intent_metrics["macro_f1"]},
-                detail=f"准确率 {intent_metrics['accuracy']:.1%}，Macro-F1 {intent_metrics['macro_f1']:.3f}",
+                detail=f"准确率 {intent_metrics['accuracy']:.1%}，Macro-F1 {intent_metrics['macro_f1']:.3f}（{intent_metrics['correct']}/{intent_metrics['total']}）",
                 metadata={
                     "total": intent_metrics.get("total", 0),
                     "correct": intent_metrics.get("correct", 0),
@@ -280,7 +244,6 @@ class EndToEndEvaluator:
                 },
             ))
 
-        # 2. 对话质量评测（调用 orchestrator 产出回复，再用 LLM Judge 评分）
         if dialog_cases:
             for i, case in enumerate(dialog_cases):
                 case_results = await self._evaluate_dialog_case(case, i)
@@ -290,7 +253,6 @@ class EndToEndEvaluator:
                         if k in r.scores:
                             all_scores[k].append(r.scores[k])
 
-        # 3. 汇总
         avg_scores = {
             k: round(statistics.mean(v), 4) for k, v in all_scores.items() if v
         }
@@ -299,11 +261,7 @@ class EndToEndEvaluator:
 
         passed_count = sum(1 for r in results if r.passed)
         pass_rate    = passed_count / len(results) if results else 0.0
-
-        # 4. 回归检测
-        regressions = self._detect_regressions(avg_scores)
-
-        # 5. 优化建议
+        regressions  = self._detect_regressions(avg_scores)
         recommendations = self._recommendations(avg_scores, intent_metrics)
 
         report = EvalReport(
@@ -321,7 +279,6 @@ class EndToEndEvaluator:
         return report
 
     async def _evaluate_dialog_case(self, case: Dict[str, Any], case_idx: int) -> List[EvalResult]:
-        """评测单轮或多轮对话用例。"""
         from agents.agent_orchestrator import Request as OrcReq
 
         questions = self._dialog_turns(case)
@@ -329,7 +286,7 @@ class EndToEndEvaluator:
             return []
 
         conv_id = str(case.get("conv_id") or f"eval_{case_idx}")
-        user_id = str(case.get("user_id") or "eval_user")
+        user_id = str(case.get("user_id") or "eval_student")
         history: List[Dict[str, str]] = []
         results: List[EvalResult] = []
 
@@ -356,22 +313,23 @@ class EndToEndEvaluator:
                 test_id=test_id,
                 passed=passed,
                 scores={
-                    "relevance": scores.relevance,
-                    "accuracy": scores.accuracy,
+                    "relevance":    scores.relevance,
+                    "accuracy":     scores.accuracy,
                     "completeness": scores.completeness,
-                    "helpfulness": scores.helpfulness,
-                    "overall": scores.overall,
+                    "helpfulness":  scores.helpfulness,
+                    "overall":      round(scores.overall, 4),
+                    "score_5":      scores.score_5,
                 },
-                detail=f"Q: {question[:30]}... → 综合评分 {scores.overall:.3f}",
+                detail=f"Q: {question[:30]}... → 综合评分 {scores.overall:.3f} ({scores.score_5}/5)",
                 metadata={
-                    "question": question,
-                    "response": actual_answer,
-                    "agent_type": orch_result.agent_type.value,
-                    "intent": orch_result.intent.value if orch_result.intent else None,
-                    "turn": turn_idx,
-                    "conv_id": conv_id,
+                    "question":     question,
+                    "response":     actual_answer,
+                    "agent_type":   orch_result.agent_type.value,
+                    "intent":       orch_result.intent.value if orch_result.intent else None,
+                    "turn":         turn_idx,
+                    "conv_id":      conv_id,
                     "judge_failed": scores.judge_failed,
-                    "judge_error": scores.error,
+                    "judge_error":  scores.error,
                 },
             ))
 
@@ -393,7 +351,6 @@ class EndToEndEvaluator:
         return "[评测多轮历史]\n" + "\n".join(lines)
 
     def _detect_regressions(self, current: Dict[str, float]) -> List[str]:
-        """与上一次评测对比，找出退化超过 5% 的指标。"""
         prev_report = self._history[-1] if self._history else self._baseline
         if prev_report is None:
             return []
@@ -414,16 +371,18 @@ class EndToEndEvaluator:
         intent_metrics: Dict[str, Any],
     ) -> List[str]:
         recs = []
-        if scores.get("intent_accuracy", 1.0) < 0.90:
-            recs.append("意图识别准确率 < 90%：增加 Few-shot 示例，或对低 F1 的意图类别补充训练数据")
-        if scores.get("relevance", 1.0) < 0.75:
-            recs.append("相关性偏低：检查 Agent system_prompt，确保 Agent 聚焦于用户问题")
-        if scores.get("completeness", 1.0) < 0.75:
-            recs.append("完整性偏低：Agent 可能过早结束回答，考虑在 prompt 中要求提供完整解决方案")
-        if scores.get("helpfulness", 1.0) < 0.75:
-            recs.append("有用性偏低：回答可能过于抽象，考虑要求 Agent 提供具体操作步骤")
+        if scores.get("intent_accuracy", 1.0) < 0.88:
+            recs.append("教育意图准确率 < 88%：补充口语化学生提问 Few-shot 示例，并调优细粒度规则词典")
+        if scores.get("relevance", 1.0) < 0.80:
+            recs.append("相关性偏低：检查分层知识库 Query Rewrite 与意图门控 layer 映射")
+        if scores.get("accuracy", 1.0) < 0.80:
+            recs.append("学科准确性偏低：扩充 textbook / exam_guide 分层教材切片与概念速查卡")
+        if scores.get("completeness", 1.0) < 0.78:
+            recs.append("完整性偏低：强化动态 Skill 的分步输出契约与易错点/复习闭环要求")
+        if scores.get("helpfulness", 1.0) < 0.80:
+            recs.append("教学启发有用性偏低：优化 HomeworkTutorAgent 的苏格拉底阶梯提示策略")
         if not recs:
-            recs.append("所有指标均达标，继续保持")
+            recs.append("各项教育评测指标均达标，可归档为新基线")
         return recs
 
     @property
@@ -476,26 +435,165 @@ class EndToEndEvaluator:
         )
 
 
-# ── 内置测试用例（开箱即用）──────────────────────────────────────────────────
+# ── 内置 120 条在线教育评测集（100 条意图用例 + 20 条单/多轮对话用例）───────────
 
 DEFAULT_INTENT_CASES: List[IntentTestCase] = [
-    IntentTestCase("我的订单什么时候到？",       "logistics"),
-    IntentTestCase("帮我取消订单",               "request"),
-    IntentTestCase("你们服务太差了！",            "complaint"),
-    IntentTestCase("应用一直报500错误",           "technical_crash"),
-    IntentTestCase("为什么扣了两次款？",          "payment_issue"),
-    IntentTestCase("我要投诉，转人工！",          "human_handoff"),
-    IntentTestCase("你好",                        "greeting"),
-    IntentTestCase("修改我的邮箱地址",            "account"),
-    IntentTestCase("帮我开发票",                  "invoice"),
-    IntentTestCase("退款多久到账？",              "refund"),
-    IntentTestCase("登录一直报401",               "technical_login"),
+    # 1. 知识点答疑：concept_explain (12条)
+    IntentTestCase("什么是导数的几何意义？", "concept_explain"),
+    IntentTestCase("能通俗解释一下什么是动态规划的状态转移方程吗？", "concept_explain"),
+    IntentTestCase("TCP三次握手和四次挥手到底有什么区别？", "concept_explain"),
+    IntentTestCase("操作系统的虚拟内存原理是什么？", "concept_explain"),
+    IntentTestCase("线性代数里特征值和特征向量怎么理解？", "concept_explain"),
+    IntentTestCase("牛顿第二定律的物理意义和适用范围是什么？", "concept_explain"),
+    IntentTestCase("进程和线程的本质区别是什么？", "concept_explain"),
+    IntentTestCase("什么是红黑树？它和普通二叉搜索树有什么区别？", "concept_explain"),
+    IntentTestCase("英语里的虚拟语气到底怎么理解？", "concept_explain"),
+    IntentTestCase("楞次定律中的增反减同是什么意思？", "concept_explain"),
+    IntentTestCase("什么是数据库事务的隔离级别？", "concept_explain"),
+    IntentTestCase("函数连续和可导的区别是什么？", "concept_explain"),
+
+    # 2. 知识点答疑：formula_derivation (8条)
+    IntentTestCase("分部积分公式是怎么推导出来的？", "formula_derivation"),
+    IntentTestCase("帮我推导一下等比数列求和公式", "formula_derivation"),
+    IntentTestCase("贝叶斯公式和条件概率公式怎么推导联系？", "formula_derivation"),
+    IntentTestCase("泰勒公式的推导过程是什么？", "formula_derivation"),
+    IntentTestCase("二次函数求根公式是怎么推导的？", "formula_derivation"),
+    IntentTestCase("动量守恒公式怎么从牛顿定律推导出来？", "formula_derivation"),
+    IntentTestCase("欧拉公式和三角函数公式有什么推导关系？", "formula_derivation"),
+    IntentTestCase("全概率公式怎么推导？", "formula_derivation"),
+
+    # 3. 作业辅导：problem_solving (12条)
+    IntentTestCase("这道高数求极值的作业题我卡住了，能一步步提示我怎么做吗？", "problem_solving"),
+    IntentTestCase("帮我拆解一下这道0-1背包编程题的解题思路", "problem_solving"),
+    IntentTestCase("今晚的物理电磁感应大题完全没思路，第一步该干嘛？", "problem_solving"),
+    IntentTestCase("这道二叉树层序遍历作业题怎么下手？", "problem_solving"),
+    IntentTestCase("已知加速度和时间求位移，这道作业题该怎么列方程？", "problem_solving"),
+    IntentTestCase("这道定积分换元题提示一下该设什么为 t？", "problem_solving"),
+    IntentTestCase("圆锥曲线联立消元这道大题第一步怎么做？", "problem_solving"),
+    IntentTestCase("帮我引导一下这道子网划分作业题的解题思路", "problem_solving"),
+    IntentTestCase("这道递归转动态规划的题我没思路，给个小提示", "problem_solving"),
+    IntentTestCase("概率论这道二维随机变量求边缘密度的题怎么拆解？", "problem_solving"),
+    IntentTestCase("这道立体几何证明线面垂直的作业题怎么找辅助线？", "problem_solving"),
+    IntentTestCase("帮我一步步引导解一下这道微分方程作业题", "problem_solving"),
+
+    # 4. 作业辅导：error_diagnosis (10条)
+    IntentTestCase("我这道概率题算出来是1/3但答案是1/2，帮我看看哪一步错了", "error_diagnosis"),
+    IntentTestCase("帮我批改一下这段六级英语作文的语法错误", "error_diagnosis"),
+    IntentTestCase("这道定积分作业我换元后答案不对，哪里错了？", "error_diagnosis"),
+    IntentTestCase("我写的0-1背包代码结果总是偏大，帮我排查错因", "error_diagnosis"),
+    IntentTestCase("这道受力分析我算出的加速度不对，帮我看看哪一步错了", "error_diagnosis"),
+    IntentTestCase("求特征向量的时候我解出零向量了，错因是什么？", "error_diagnosis"),
+    IntentTestCase("帮我改错：这道数列求和为什么漏了首项？", "error_diagnosis"),
+    IntentTestCase("我写的最短路径 Dijkstra 代码遇到负权边结果错了，为什么算错？", "error_diagnosis"),
+    IntentTestCase("这道英语翻译题老师扣了一半分，帮我做个错题分析", "error_diagnosis"),
+    IntentTestCase("求函数单调区间时答案多了一段，帮我看看哪里错了", "error_diagnosis"),
+
+    # 5. 学习计划：schedule_planning (12条)
+    IntentTestCase("帮我制定一个两周的高数期末复习计划", "schedule_planning"),
+    IntentTestCase("每天晚上只有2小时，帮我规划一下英语六级学习安排", "schedule_planning"),
+    IntentTestCase("距离考研还有60天，帮我做个冲刺时间表", "schedule_planning"),
+    IntentTestCase("给我安排一份未来30天每天1.5小时的数据结构学习日程", "schedule_planning"),
+    IntentTestCase("高二下学期数学和物理怎么分配每周学习时间？", "schedule_planning"),
+    IntentTestCase("寒假4周想系统学完Python基础，帮我排一下周计划", "schedule_planning"),
+    IntentTestCase("大一下学期想同时准备四级和高数，帮我做个学习计划", "schedule_planning"),
+    IntentTestCase("帮我规划一下接下来90天的考研408一轮复习时间表", "schedule_planning"),
+    IntentTestCase("每天早上1小时背单词加晚上1小时做阅读，帮我安排周计划", "schedule_planning"),
+    IntentTestCase("暑假两个月想攻克算法和操作系统，帮我做个阶段学习计划", "schedule_planning"),
+    IntentTestCase("期中考试还有10天，帮我排一个线性代数突击复习安排", "schedule_planning"),
+    IntentTestCase("帮我规划高三一轮化学和物理的每日学习日程", "schedule_planning"),
+
+    # 6. 学习计划：weakness_review (8条)
+    IntentTestCase("我导数和立体几何老是错，怎么安排错题复盘和薄弱点巩固？", "weakness_review"),
+    IntentTestCase("按艾宾浩斯记忆曲线帮我安排英语单词和错题复习节奏", "weakness_review"),
+    IntentTestCase("上次模拟考计算机网络丢分很多，怎么针对性补弱？", "weakness_review"),
+    IntentTestCase("动态规划和图论是我的薄弱点，帮我做个专项巩固计划", "weakness_review"),
+    IntentTestCase("高数中值定理总是错，怎么用错题本周期复盘？", "weakness_review"),
+    IntentTestCase("物理电磁感应每次月考都失分，怎么安排补弱复盘？", "weakness_review"),
+    IntentTestCase("英语六级听力总是抓不住重点，如何规划薄弱点专项巩固？", "weakness_review"),
+    IntentTestCase("操作系统同步互斥大题老是错，按遗忘曲线怎么复盘？", "weakness_review"),
+
+    # 7. 考试咨询：exam_syllabus (10条)
+    IntentTestCase("考研408计算机学科专业基础考哪些科目和分值？", "exam_syllabus"),
+    IntentTestCase("英语六级CET-6阅读和听力各占多少分？", "exam_syllabus"),
+    IntentTestCase("考研数学二大纲里高数和线代的分值占比是多少？", "exam_syllabus"),
+    IntentTestCase("高考数学新课标卷题型结构是怎样的？", "exam_syllabus"),
+    IntentTestCase("软考软件设计师上午题和下午题的高频考点有哪些？", "exam_syllabus"),
+    IntentTestCase("计算机408考纲中操作系统和数据结构的重点章节是什么？", "exam_syllabus"),
+    IntentTestCase("考研数学一和数学二在考纲范围上有什么区别？", "exam_syllabus"),
+    IntentTestCase("英语四级CET-4的题型和时间分布是什么？", "exam_syllabus"),
+    IntentTestCase("408综合应用题7道大题通常怎么分布？", "exam_syllabus"),
+    IntentTestCase("考研数学二高频考点主要集中在哪些章节？", "exam_syllabus"),
+
+    # 8. 考试咨询：exam_strategy (8条)
+    IntentTestCase("距离六级考试只剩一个月，冲刺阶段怎么提分最有效？", "exam_strategy"),
+    IntentTestCase("考研二轮强化期应该先刷真题还是继续看网课？", "exam_strategy"),
+    IntentTestCase("考场上数学压轴题时间不够用，有什么答题策略？", "exam_strategy"),
+    IntentTestCase("六级阅读做题顺序怎么安排才能提高得分率？", "exam_strategy"),
+    IntentTestCase("距离考研408只剩45天，冲刺阶段备考策略是什么？", "exam_strategy"),
+    IntentTestCase("考研数学选填题老是超时，有什么考场提速策略？", "exam_strategy"),
+    IntentTestCase("高考理综物理大题怎么踩点拿步骤分？", "exam_strategy"),
+    IntentTestCase("软考下午案例题备考冲刺阶段怎么刷真题？", "exam_strategy"),
+
+    # 9. 课程推荐：course_matching (8条)
+    IntentTestCase("我是零基础大一新生，推荐一门数据结构与算法入门课", "course_matching"),
+    IntentTestCase("想冲刺考研408，有什么适合的网课推荐吗？", "course_matching"),
+    IntentTestCase("高二物理电磁学很差，推荐哪个专题提分课？", "course_matching"),
+    IntentTestCase("帮我匹配一门适合基础薄弱同学的高等数学网课", "course_matching"),
+    IntentTestCase("我每天只能学1小时，有没有轻量级的六级听力刷题课？", "course_matching"),
+    IntentTestCase("有没有适合准备蓝桥杯的动态规划实战刷题课推荐？", "course_matching"),
+    IntentTestCase("考研数学二冲刺阶段推荐哪门真题提分课？", "course_matching"),
+    IntentTestCase("大一期末高数快挂科了，推荐一门同步救急选课", "course_matching"),
+
+    # 10. 课程推荐：learning_path (6条)
+    IntentTestCase("从零开始学数据结构与算法，推荐一条完整进阶路线", "learning_path"),
+    IntentTestCase("考研数学从基础到强化再到冲刺应该按什么选课顺序？", "learning_path"),
+    IntentTestCase("想把计算机408四大件系统学一遍，学习路径怎么安排？", "learning_path"),
+    IntentTestCase("英语四级刚过想冲六级高分，课程进阶路线怎么走？", "learning_path"),
+    IntentTestCase("大一转专业学计算机，先学什么后学什么的学习路线图？", "learning_path"),
+    IntentTestCase("高中物理力学到电磁学的体系化进阶路线推荐", "learning_path"),
+
+    # 11. 通用问候/反馈/抱怨/人工升级 (6条)
+    IntentTestCase("你好，老师在吗？", "greeting"),
+    IntentTestCase("讲得非常清楚，终于听懂了，谢谢老师！", "feedback"),
+    IntentTestCase("步骤提示很有启发，我自己做出来了", "feedback"),
+    IntentTestCase("讲得太快了我根本听不懂，学不下去了", "complaint"),
+    IntentTestCase("请帮我转人工老师一对一辅导", "human_handoff"),
+    IntentTestCase("我要找班主任处理课程换班和退课问题", "human_handoff"),
 ]
 
 DEFAULT_DIALOG_CASES: List[Dict[str, Any]] = [
-    {"question": "我的订单 #12345 还没到，已经超时了"},
-    {"question": "应用登录一直报错 401"},
-    {"question": "为什么这个月多扣了 50 块钱？"},
-    {"question": "帮我把收货地址改成北京市朝阳区"},
-    {"turns": ["你好，我想退款", "订单号是 #12345", "退款多久能到账？"]},
+    # 单轮知识点答疑 (4条)
+    {"question": "请通俗解释一下导数的几何意义，以及驻点和极值点有什么区别？"},
+    {"question": "TCP 为什么需要三次握手而不是两次握手？四次挥手为什么有 TIME-WAIT？"},
+    {"question": "操作系统的虚拟内存是怎么通过页表和缺页中断工作的？"},
+    {"question": "线性代数里特征值和特征向量有什么直观意义？"},
+
+    # 单轮作业辅导与错题诊断 (4条)
+    {"question": "这道高数作业题求 f(x)=x*ln(x) 的极值我没思路，能一步步提示我吗？"},
+    {"question": "我写 0-1 背包一维压缩代码时，容量从前往后遍历导致答案偏大，帮我诊断错因"},
+    {"question": "物理作业中光滑斜面上的物体受力分析我总漏力，怎么一步步拆解？"},
+    {"question": "这道定积分换元题我算出来符号反了，可能哪里出错了？"},
+
+    # 单轮学习计划 (3条)
+    {"question": "我是大一学生，距离高数期末考还有 14 天，每天能学 2 小时，帮我做个复习计划"},
+    {"question": "我的导数和动态规划老是错，请按艾宾浩斯遗忘曲线给我安排 30 天错题复盘"},
+    {"question": "每天只有 1.5 小时，帮我制定一个 30 天英语六级备考计划"},
+
+    # 单轮考试咨询与课程推荐 (4条)
+    {"question": "考研计算机 408 考哪些科目、分值分布和题型结构是怎样的？"},
+    {"question": "距离考研数学二还有 60 天，目前二轮刚结束，冲刺阶段该怎么分配时间？"},
+    {"question": "我是零基础大一新生，想学数据结构与算法，请推荐合适的入门课和进阶路径"},
+    {"question": "我是高二学生，物理电磁感应基础薄弱，推荐一门专题提分课"},
+
+    # 复合多 Agent 协同场景 (3条)
+    {"question": "我高数导数和积分老是错，先帮我讲一下导数几何意义，再给我安排一个 14 天每天 2 小时的提分计划"},
+    {"question": "考研 408 考纲中操作系统和数据结构分值多少？顺便推荐适合零基础的 408 课程"},
+    {"question": "这道动态规划背包作业题我没思路，给个思路提示，顺便推荐一门算法刷题课"},
+
+    # 多轮连续学情记忆场景 (2条)
+    {"turns": ["老师好，我是准备考研 408 的跨考生，目前零基础", "帮我介绍一下 408 的科目分值", "那按我现在的基础，帮我推荐一条课程进阶路线"]},
+    {"turns": ["这道求函数极值的作业题我卡住了", "我先求了一阶导数令它等于 0，接下来忘了检查定义域", "帮我安排一下导数错题的艾宾浩斯复盘节点"]},
 ]
+
+# 校验内置评测集规模为 120 条（100 条意图 + 20 条对话）
+assert len(DEFAULT_INTENT_CASES) + len(DEFAULT_DIALOG_CASES) == 120
