@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from anthropic import AsyncAnthropic
 
+from core.embedding import EmbeddingService
 from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
@@ -279,6 +280,7 @@ class IntentRecognizer:
         base_url: Optional[str] = None,
         model: str = "claude-3-5-sonnet-20241022",
         confidence_threshold: float = 0.5,
+        embedding_service: Optional[EmbeddingService] = None,
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
@@ -286,6 +288,7 @@ class IntentRecognizer:
         self.client    = AsyncAnthropic(**kwargs)
         self.model     = model
         self.threshold = confidence_threshold
+        self._embedding_service = embedding_service or EmbeddingService()
         self._embedding_enabled = True
 
         self._tpl_embeddings: Dict[IntentCategory, List[List[float]]] = {}
@@ -542,7 +545,10 @@ class IntentRecognizer:
             return
 
         all_texts = [t for cat in missing for t in _TEMPLATES[cat]]
-        vecs = [await self._embed_text(text) for text in all_texts]
+        if self._embedding_service is not None:
+            vecs = await self._embedding_service.aembed_texts(all_texts)
+        else:
+            vecs = [await self._embed_text(text) for text in all_texts]
         idx = 0
         for cat in missing:
             n = len(_TEMPLATES[cat])
@@ -550,13 +556,8 @@ class IntentRecognizer:
             idx += n
 
     async def _embed_text(self, text: str) -> List[float]:
-        embeddings = getattr(self.client, "embeddings", None)
-        if embeddings is not None:
-            try:
-                resp = await embeddings.create(model="voyage-3-lite", input=[text])
-                return list(resp.data[0].embedding)
-            except Exception as ex:
-                logger.warning(f"远端 Embedding 失败，使用本地向量兜底: {ex}")
+        if self._embedding_service is not None:
+            return await self._embedding_service.aembed_text(text)
         return self._local_embedding(text)
 
     @staticmethod

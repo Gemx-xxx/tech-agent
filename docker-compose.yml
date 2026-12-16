@@ -1,9 +1,9 @@
-# EchoMind 智能客服系统 — Docker Compose 服务编排
-# 三级记忆架构：Redis（工作记忆）+ ChromaDB（情景记忆 + 用户画像）
+# 知路教育辅导平台 — Docker Compose 服务编排
+# 三级记忆与混合检索架构：Redis（工作记忆 + 学情画像）+ Milvus Standalone（etcd + MinIO 存算分离）
 
 services:
 
-  # ── Redis 缓存（工作记忆）────────────────────────────────────────────────────
+  # ── Redis 缓存（工作记忆 / 会话摘要 / 学生学情画像 KV）─────────────────────────
   redis:
     image: redis:7-alpine
     container_name: echomind-redis
@@ -21,27 +21,82 @@ services:
       timeout: 5s
       retries: 5
 
-  # ── ChromaDB 向量数据库（情景记忆 + 用户画像）────────────────────────────────
-  chromadb:
-    image: chromadb/chroma:0.5.23
-    container_name: echomind-chromadb
-    ports:
-      - "8001:8000"
+  # ── Milvus 依赖 1：etcd（存储 Collection Schema / 元数据 / 路由状态）────────────
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.16
+    container_name: zhilu-milvus-etcd
     environment:
-      - IS_PERSISTENT=TRUE
-      - PERSIST_DIRECTORY=/chroma/chroma
-      - ANONYMIZED_TELEMETRY=FALSE
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
     volumes:
-      - chromadb-data:/chroma/chroma
+      - etcd-data:/etcd
+    command: >
+      etcd
+      -advertise-client-urls=http://etcd:2379
+      -listen-client-urls http://0.0.0.0:2379
+      --data-dir /etcd
     restart: unless-stopped
     networks:
       - echomind-network
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v1/heartbeat || exit 1"]
+      test: ["CMD", "etcdctl", "endpoint", "health"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
+
+  # ── Milvus 依赖 2：MinIO（对象存储，持久化向量段与 WAL 日志）───────────────────
+  minio:
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    container_name: zhilu-milvus-minio
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    volumes:
+      - minio-data:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    restart: unless-stopped
+    networks:
+      - echomind-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Milvus 2.5 Standalone 向量数据库（Dense HNSW + BM25 原生混合检索）──────────
+  milvus:
+    image: milvusdb/milvus:v2.5.6
+    container_name: zhilu-milvus-standalone
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    ports:
+      - "19530:19530"   # gRPC 向量检索端口
+      - "9091:9091"     # 健康检查 / Metrics 端口
+    volumes:
+      - milvus-data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - echomind-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 45s
+      timeout: 10s
+      retries: 5
 
   # ── Prometheus 监控 ─────────────────────────────────────────────────────────
   prometheus:
@@ -67,7 +122,7 @@ services:
       retries: 3
       start_period: 10s
 
-  # ── EchoMind 主应用 ─────────────────────────────────────────────────────────
+  # ── 知路主应用 ──────────────────────────────────────────────────────────────
   echomind:
     build:
       context: .
@@ -79,20 +134,19 @@ services:
     env_file:
       - .env
     environment:
-      # 容器内固定值，覆盖 .env 中的本地路径
+      # 容器内固定服务地址，覆盖 .env 中的 localhost
       - REDIS_URL=redis://:${REDIS_PASSWORD:-echomind123}@redis:6379/0
-      - CHROMA_PERSIST_DIRECTORY=/app/data/chroma
+      - MILVUS_URI=http://milvus:19530
       - EVAL_BASELINE_PATH=/app/data/eval/baseline.json
       - ECHOMIND_SKILLS_DIR=/app/skills
     volumes:
-      - ./data/chroma:/app/data/chroma
       - ./data/eval:/app/data/eval
       - ./skills:/app/skills
       - ./logs:/app/logs
     depends_on:
       redis:
         condition: service_healthy
-      chromadb:
+      milvus:
         condition: service_healthy
     restart: unless-stopped
     networks:
@@ -137,6 +191,8 @@ networks:
 # ── 数据卷 ──────────────────────────────────────────────────────────────────
 volumes:
   redis-data:
-  chromadb-data:
+  etcd-data:
+  minio-data:
+  milvus-data:
   prometheus-data:
   nginx-logs:

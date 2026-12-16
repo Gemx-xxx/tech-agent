@@ -1,6 +1,6 @@
 # 知路 Agent 教育辅导平台 (`teech-agent`)
 
-面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + MCP + Redis + ChromaDB + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「意图识别与参数提取 → 分层知识库 RAG → 多 Agent 协同编排 → 三层学情记忆 → 动态 Skills 插件 → 监控与 LLM-as-Judge 评测」完整工程闭环。
+面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + MCP + Redis + Milvus 2.5+ + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「意图识别与参数提取 → Milvus 原生混合检索分层 RAG → 多 Agent 协同编排 → 三层学情记忆 → 动态 Skills 插件 → 监控与 LLM-as-Judge 评测」完整工程闭环。
 
 ## 核心架构与技术亮点
 
@@ -8,13 +8,14 @@
    - **LLM Few-shot（70%）+ Embedding 向量相似度（20%）+ 规则关键词（10%）** 三路并行融合，支持细粒度教育意图修正（共覆盖 20+ 教育意图类别）。
    - 内置规则引擎零延迟提取 `subject`（学科）、`grade_level`（学段）、`exam_type`（目标考试）、`topic`（知识点）、`timeframe`（周期）、`difficulty`（基础水平）等结构化参数。
 
-2. **ChromaDB 分层知识库与查询改写** (`mcp/knowledge_base.py`, `mcp/tool_manager.py`)
-   - 物理隔离 4 大教育知识层：`textbook`（教材核心知识点）、`homework_bank`（作业思路与高频错因）、`exam_guide`（考纲与备考指南）、`course_catalog`（体系化课程目录）。
-   - 结合 **Query Rewrite（教育口语化查询改写）**，将学生口语提问扩写为规范学科术语多角度子查询，显著提升召回率。
+2. **Milvus 2.5+ 强 Schema 分层混合检索知识库与独立 Embedding 服务** (`core/embedding.py`, `mcp/knowledge_base.py`, `mcp/tool_manager.py`)
+   - **单表强 Schema + Partition Key 治理**：将 4 大教育知识层（`textbook` / `homework_bank` / `exam_guide` / `course_catalog`）统一在 `zhilu_knowledge_base` Collection 中，以 `layer` 作为 Partition Key 实现高效分区过滤与一键跨层兜底。
+   - **独立中文 Embedding 服务**：解耦向量计算与存储，通过 `EmbeddingService` 对接 OpenAI 兼容中文强模型（如 `BAAI/bge-m3`, 1024 维），离线或无密钥时自动降级为确定性 L2 归一化向量。
+   - **Query Rewrite（教育口语化查询改写）**：将学生口语提问扩写为规范学科术语多角度子查询，显著提升召回率。
 
-3. **意图门控 RAG、多路召回、LLM 重排与工具高可用治理** (`api/main.py`, `mcp/tool_manager.py`)
+3. **意图门控 RAG、Milvus 原生多路混合召回、LLM 重排与工具高可用治理** (`api/main.py`, `mcp/tool_manager.py`)
    - **意图门控 RAG**：纯寒暄、致谢、人工转接跳过无效知识检索；教育类意图自动映射到对应优先知识层。
-   - **多路混合召回 + RRF 融合 + LLM 重排**：结合 ChromaDB 向量语义召回与词法/术语匹配召回，经 RRF 融合后由 LLM Rerank 精排。
+   - **Dense (HNSW/COSINE) + Sparse (BM25) + 原生 RRF 融合 + LLM 重排**：利用 Milvus 2.5+ 内置中文分词器与 BM25 Function 自动生成稀疏向量，与 `bge-m3` 稠密向量通过原生 `RRFRanker(k=60)` 融合后再由 LLM Rerank 精排。
    - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
 4. **7 大教育专职 Agent 与多 Agent 并行协同** (`agents/agent_orchestrator.py`, `agents/tools.py`)
@@ -28,7 +29,7 @@
    - 所有 Agent 共享分层 RAG 工具 `search_knowledge_base`，严格隔离工具白名单并做 JSON Schema 校验；复合提问（如“讲知识点 + 定学习计划”）自动触发多 Agent 并行协作并由 `ResponseComposer` 统一汇总。
 
 5. **三层学情记忆架构** (`memory/conversation_memory.py`)
-   - **工作记忆（Redis）** + **历史摘要与情景记忆（Redis + ChromaDB）** + **学生学情画像（ChromaDB）**，自动提炼年级、目标考试、薄弱知识点、已掌握主题和每日可用时长，支撑长会话连续性与个性化辅导。
+   - **工作记忆与会话摘要（Redis）** + **情景记忆（Milvus `zhilu_episodic_memory`，以 `user_id` 为 Partition Key + HNSW/COSINE）** + **学生学情画像（Redis 持久化 KV + 用户级 `asyncio.Lock` 并发防覆盖）**，自动提炼年级、目标考试、薄弱知识点、已掌握主题和每日可用时长。
 
 6. **动态 Skills 插件热加载与 120 条教育评测集闭环** (`core/skill_loader.py`, `skills/`, `evaluation/evaluator.py`)
    - 内置 6 大教育动态 Skills（`general_tutoring` / `knowledge_qa` / `homework_tutoring` / `study_planning` / `exam_consultation` / `course_recommendation`），支持 `POST /skills/reload` 零重启热更新。
@@ -40,11 +41,12 @@
 api/main.py                     FastAPI 入口、意图门控分层 RAG 与 REST API
 agents/agent_orchestrator.py    7 大教育专职 Agent、三层路由、并行协作与 ResponseComposer
 agents/tools.py                 14 个教育领域专职工具 + 共享分层 RAG 工具
+core/embedding.py               统一中文 Embedding 向量化服务（OpenAI 兼容 API + 离线归一化兜底）
 core/intent_recognizer.py       三路融合意图识别 + 教育结构化实体提取
 core/skill_loader.py            动态 Skills 插件热加载引擎
-mcp/knowledge_base.py           ChromaDB 四层教育知识库 + 向量/词法多路混合召回 (RRF)
+mcp/knowledge_base.py           Milvus 2.5+ 强 Schema 分层知识库 + Dense/BM25 原生混合检索 (RRF)
 mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
-memory/conversation_memory.py   Redis + ChromaDB 工作记忆/历史摘要/学生学情画像三层记忆
+memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 情景向量记忆 / 并发安全学情画像）
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
 skills/                         6 大教育动态 Skills (SKILL.md)

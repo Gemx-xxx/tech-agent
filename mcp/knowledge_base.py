@@ -1,128 +1,336 @@
 """
-知路教育辅导平台 —— 分层 ChromaDB RAG 知识库与多路混合召回
+知路教育辅导平台 —— 基于 Milvus 2.5+ 的分层混合检索知识库（Dense + BM25 + RRF）
 
-核心特性：
-  1. 分层知识库（Layered Knowledge Base）：
-     - textbook       教材核心知识点与原理库
-     - homework_bank  典型作业题型、启发提示与高频错因库
-     - exam_guide     考纲说明、题型分值与备考策略库
-     - course_catalog 体系化课程目录与学习路径库
-  2. 多路召回 + RRF 融合（Multi-path Recall + Reciprocal Rank Fusion）：
-     - 路径 1：ChromaDB 向量语义检索（支持按 layer / subject 过滤及全局兜底）
-     - 路径 2：词法/关键词匹配召回（精准命中专有名词、公式名、考试编号如 408 / CET-6 / TCP）
-     - 通过 RRF 融合排序后送入 MCPToolManager 的 LLM Rerank。
+核心架构升级（相比原 ChromaDB 方案）：
+  1. 强 Schema 单表统一治理（Collection: zhilu_knowledge_base）：
+     - 将原 4 个独立 Collection 合并为 1 个统一 Collection，通过 `layer` 标量字段作为
+       Partition Key 实现逻辑分区隔离与高效过滤（textbook / homework_bank / exam_guide / course_catalog）。
+  2. 原生多路混合检索（Hybrid Search）：
+     - 路 1（稠密语义向量）：由独立 EmbeddingService（如 BAAI/bge-m3, 1024 维）生成，
+       采用 HNSW 索引 + COSINE 余弦相似度度量。
+     - 路 2（稀疏全文向量）：由 Milvus 2.5+ 内置 BM25 Function 从 `content` 自动分词生成，
+       采用 SPARSE_INVERTED_INDEX + BM25 度量，替代原先脆弱的进程内存词法索引。
+     - 融合排序：通过 Milvus 原生 RRFRanker(k=60) 融合后送入 MCPToolManager 的 LLM Rerank。
+  3. 离线/测试弹性兜底：
+     - 当 Milvus 服务未启动（如本地单测或未开启 Docker）时，自动降级为内存混合检索模式，
+       保证主链路与自动化测试均可稳定运行。
 """
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import chromadb
+from core.embedding import EmbeddingService, cosine_similarity
+
+try:
+    from pymilvus import (
+        AnnSearchRequest,
+        DataType,
+        Function,
+        FunctionType,
+        MilvusClient,
+        RRFRanker,
+    )
+    _PYMILVUS_AVAILABLE = True
+except Exception:  # pragma: no cover - 仅在未安装 pymilvus 时触发
+    AnnSearchRequest = None  # type: ignore
+    DataType = None  # type: ignore
+    Function = None  # type: ignore
+    FunctionType = None  # type: ignore
+    MilvusClient = None  # type: ignore
+    RRFRanker = None  # type: ignore
+    _PYMILVUS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
 VALID_LAYERS = ("textbook", "homework_bank", "exam_guide", "course_catalog")
 
 
-class KnowledgeBase:
-    """基于 ChromaDB 的教育分层 RAG 知识库（支持多路混合召回）。"""
+def escape_milvus_str(value: str) -> str:
+    """转义 Milvus 标量过滤表达式中的引号和反斜杠，防止过滤表达式注入。"""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
 
-    COLLECTION_PREFIX = "zhilu_kb_"
+
+class KnowledgeBase:
+    """基于 Milvus 2.5+ 的教育分层混合检索 RAG 知识库。"""
+
+    DEFAULT_COLLECTION = "zhilu_knowledge_base"
     DEFAULT_LAYER = "textbook"
+    OUTPUT_FIELDS = ["id", "title", "content", "layer", "subject", "chunk_index", "total_chunks"]
 
     def __init__(
         self,
-        chroma_host: str = "localhost",
-        chroma_port: int = 8000,
-        chroma_path: str = "./data/chroma",
+        milvus_uri: Optional[str] = None,
+        milvus_token: Optional[str] = None,
+        milvus_db: Optional[str] = None,
+        collection_name: Optional[str] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+        milvus_client: Optional[Any] = None,
+        load_defaults: bool = True,
     ):
-        self._use_server = False
-        try:
-            self._client = chromadb.HttpClient(
-                host=chroma_host,
-                port=chroma_port,
-                settings=chromadb.Settings(anonymized_telemetry=False),
-            )
-            self._client.heartbeat()
-            self._use_server = True
-            logger.info(f"分层知识库 ChromaDB 已连接: {chroma_host}:{chroma_port}")
-        except Exception:
-            logger.info(f"分层知识库 ChromaDB 服务不可用，使用本地模式: {chroma_path}")
-            self._client = chromadb.PersistentClient(
-                path=chroma_path,
-                settings=chromadb.Settings(anonymized_telemetry=False),
-            )
+        self.milvus_uri = (
+            os.getenv("MILVUS_URI", "http://localhost:19530").strip()
+            if milvus_uri is None
+            else str(milvus_uri).strip()
+        )
+        self.milvus_token = (
+            os.getenv("MILVUS_TOKEN", "").strip()
+            if milvus_token is None
+            else str(milvus_token).strip()
+        )
+        self.milvus_db = (
+            os.getenv("MILVUS_DB_NAME", "default").strip()
+            if milvus_db is None
+            else str(milvus_db).strip()
+        )
+        self.collection_name = (
+            os.getenv("MILVUS_KB_COLLECTION", self.DEFAULT_COLLECTION).strip()
+            if collection_name is None
+            else str(collection_name).strip()
+        )
 
-        # 为四大教育知识层分别创建独立 Collection（物理分层隔离）
-        self._collections: Dict[str, Any] = {
-            layer: self._client.get_or_create_collection(
-                name=f"{self.COLLECTION_PREFIX}{layer}",
-                metadata={"description": f"知路教育分层知识库 - {layer}"},
-            )
-            for layer in VALID_LAYERS
-        }
-        # 保留主引用以兼容旧调用
-        self._collection = self._collections[self.DEFAULT_LAYER]
-        # 轻量级内存词法索引，支撑多路召回中的关键词/术语匹配路径
-        self._lexical_docs: List[Dict[str, Any]] = []
+        self._embedding = embedding_service or EmbeddingService()
+        self._client: Optional[Any] = None
+        self._use_milvus = False
+        self._hybrid_enabled = False
 
-        if self.doc_count == 0:
-            self._load_default_docs()
+        # 离线降级内存存储（仅在 Milvus 不可达时启用）
+        self._memory_docs: Dict[str, Dict[str, Any]] = {}
+
+        if milvus_client is not None:
+            self._client = milvus_client
+            self._use_milvus = True
+            self._ensure_collection()
         else:
-            self._rebuild_lexical_index()
+            self._connect_milvus()
+
+        if load_defaults and self.doc_count == 0:
+            self._load_default_docs()
+
+    # ── Milvus 连接与强 Schema 初始化 ─────────────────────────────────────────
+
+    def _connect_milvus(self) -> None:
+        if not _PYMILVUS_AVAILABLE:
+            logger.warning("pymilvus 未安装，知识库降级为内存混合检索模式")
+            return
+        try:
+            connect_timeout = float(os.getenv("MILVUS_CONNECT_TIMEOUT_S", "3"))
+            kwargs: Dict[str, Any] = {"uri": self.milvus_uri, "timeout": connect_timeout}
+            if self.milvus_token:
+                kwargs["token"] = self.milvus_token
+            if self.milvus_db and self.milvus_db != "default":
+                kwargs["db_name"] = self.milvus_db
+
+            client = MilvusClient(**kwargs)
+            # 触发轻量连通性检查
+            client.list_collections()
+            self._client = client
+            self._use_milvus = True
+            self._ensure_collection()
+            logger.info(
+                "分层知识库已连接 Milvus: uri=%s, collection=%s, hybrid_bm25=%s, dim=%d",
+                self.milvus_uri,
+                self.collection_name,
+                self._hybrid_enabled,
+                self._embedding.dim,
+            )
+        except Exception as ex:
+            logger.warning(
+                "Milvus 服务不可用 (%s: %s)，知识库降级为内存混合检索模式",
+                self.milvus_uri,
+                ex,
+            )
+            self._client = None
+            self._use_milvus = False
+            self._hybrid_enabled = False
+
+    def _ensure_collection(self) -> None:
+        """
+        构建强 Schema + HNSW 稠密索引 + BM25 稀疏倒排索引。
+        若目标 Milvus 版本不支持 BM25 Function，自动回退为纯稠密向量 Schema。
+        """
+        assert self._client is not None
+        if self._client.has_collection(self.collection_name):
+            self._hybrid_enabled = self._detect_hybrid_support()
+            self._safe_load_collection()
+            return
+
+        if self._try_create_hybrid_collection():
+            self._hybrid_enabled = True
+            self._safe_load_collection()
+            return
+
+        self._create_dense_only_collection()
+        self._hybrid_enabled = False
+        self._safe_load_collection()
+
+    def _try_create_hybrid_collection(self) -> bool:
+        """创建支持 Dense (HNSW/COSINE) + Sparse (BM25) 原生混合检索的 Collection。"""
+        if not _PYMILVUS_AVAILABLE or Function is None or FunctionType is None:
+            return False
+        assert self._client is not None
+        try:
+            schema = self._client.create_schema(auto_id=False, enable_dynamic_field=True)
+            schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
+            schema.add_field("title", DataType.VARCHAR, max_length=256)
+            schema.add_field(
+                "content",
+                DataType.VARCHAR,
+                max_length=4096,
+                enable_analyzer=True,
+                analyzer_params={"type": "chinese"},
+            )
+            schema.add_field("layer", DataType.VARCHAR, max_length=32, is_partition_key=True)
+            schema.add_field("subject", DataType.VARCHAR, max_length=64)
+            schema.add_field("chunk_index", DataType.INT64)
+            schema.add_field("total_chunks", DataType.INT64)
+            schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=self._embedding.dim)
+            schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
+
+            bm25_fn = Function(
+                name="content_bm25_emb",
+                input_field_names=["content"],
+                output_field_names=["sparse_vector"],
+                function_type=FunctionType.BM25,
+            )
+            schema.add_function(bm25_fn)
+
+            index_params = self._client.prepare_index_params()
+            index_params.add_index(
+                field_name="dense_vector",
+                index_type="HNSW",
+                metric_type="COSINE",
+                params={"M": 16, "efConstruction": 200},
+            )
+            index_params.add_index(
+                field_name="sparse_vector",
+                index_type="SPARSE_INVERTED_INDEX",
+                metric_type="BM25",
+            )
+            index_params.add_index(field_name="subject", index_type="INVERTED")
+
+            self._client.create_collection(
+                collection_name=self.collection_name,
+                schema=schema,
+                index_params=index_params,
+                num_partitions=16,
+            )
+            logger.info("已创建 Milvus 混合检索 Collection: %s (Dense HNSW + BM25 + Partition Key)", self.collection_name)
+            return True
+        except Exception as ex:
+            logger.warning("创建 Milvus BM25 混合检索表失败，回退为稠密向量表: %s", ex)
+            return False
+
+    def _create_dense_only_collection(self) -> None:
+        """降级创建稠密向量 Collection（兼容低版本 Milvus）。"""
+        assert self._client is not None
+        schema = self._client.create_schema(auto_id=False, enable_dynamic_field=True)
+        schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
+        schema.add_field("title", DataType.VARCHAR, max_length=256)
+        schema.add_field("content", DataType.VARCHAR, max_length=4096)
+        schema.add_field("layer", DataType.VARCHAR, max_length=32, is_partition_key=True)
+        schema.add_field("subject", DataType.VARCHAR, max_length=64)
+        schema.add_field("chunk_index", DataType.INT64)
+        schema.add_field("total_chunks", DataType.INT64)
+        schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=self._embedding.dim)
+
+        index_params = self._client.prepare_index_params()
+        index_params.add_index(
+            field_name="dense_vector",
+            index_type="HNSW",
+            metric_type="COSINE",
+            params={"M": 16, "efConstruction": 200},
+        )
+        self._client.create_collection(
+            collection_name=self.collection_name,
+            schema=schema,
+            index_params=index_params,
+            num_partitions=16,
+        )
+
+    def _detect_hybrid_support(self) -> bool:
+        assert self._client is not None
+        try:
+            desc = self._client.describe_collection(self.collection_name)
+            fields = desc.get("fields", []) if isinstance(desc, dict) else []
+            return any(f.get("name") == "sparse_vector" for f in fields if isinstance(f, dict))
+        except Exception:
+            return False
+
+    def _safe_load_collection(self) -> None:
+        assert self._client is not None
+        try:
+            self._client.load_collection(self.collection_name)
+        except Exception as ex:
+            logger.debug("load_collection 跳过或已加载: %s", ex)
 
     # ── 文档管理 ──────────────────────────────────────────────────────────────
 
     def add_documents(self, documents: List[Dict[str, Any]]) -> int:
         """
-        批量导入文档到对应知识层。
+        批量导入文档到 Milvus 分层知识库。
 
         documents 格式:
           [{"title": "...", "content": "...", "layer": "textbook", "subject": "高等数学"}, ...]
         """
-        grouped: Dict[str, Tuple[List[str], List[str], List[Dict[str, Any]]]] = {}
-        total_added = 0
+        prepared: List[Dict[str, Any]] = []
+        texts_to_embed: List[str] = []
 
         for doc in documents:
-            title = str(doc.get("title", "")).strip()
+            title = str(doc.get("title", "")).strip()[:250]
             content = str(doc.get("content", "")).strip()
             layer = self._normalize_layer(doc.get("layer"))
-            subject = str(doc.get("subject", "通用")).strip() or "通用"
+            subject = (str(doc.get("subject", "通用")).strip() or "通用")[:60]
             chunks = self._chunk_text(content, chunk_size=500)
 
-            ids, docs, metas = grouped.setdefault(layer, ([], [], []))
             for i, chunk in enumerate(chunks):
-                doc_id = hashlib.md5(f"{layer}_{title}_{i}_{chunk[:60]}".encode("utf-8")).hexdigest()
-                meta = {
+                safe_chunk = chunk[:4000]
+                doc_id = hashlib.md5(f"{layer}_{title}_{i}_{safe_chunk[:60]}".encode("utf-8")).hexdigest()
+                prepared.append({
+                    "id": doc_id,
                     "title": title,
+                    "content": safe_chunk,
                     "layer": layer,
                     "subject": subject,
                     "chunk_index": i,
                     "total_chunks": len(chunks),
-                }
-                ids.append(doc_id)
-                docs.append(chunk)
-                metas.append(meta)
-                self._lexical_docs.append({
-                    "id": doc_id,
-                    "title": title,
-                    "content": chunk,
-                    "layer": layer,
-                    "subject": subject,
-                    "chunk": i,
                 })
-                total_added += 1
+                # 拼接标题与正文进行向量化，提升知识点标题语义命中率
+                texts_to_embed.append(f"{title}\n{safe_chunk}" if title else safe_chunk)
 
-        for layer, (ids, docs, metas) in grouped.items():
-            if ids:
-                self._collections[layer].upsert(ids=ids, documents=docs, metadatas=metas)
-                logger.info(f"分层知识库 [{layer}] 导入 {len(ids)} 个文档片段")
+        if not prepared:
+            return 0
 
-        return total_added
+        vectors = self._embedding.embed_texts(texts_to_embed)
+        rows: List[Dict[str, Any]] = []
+        for item, vec in zip(prepared, vectors):
+            row = dict(item)
+            row["dense_vector"] = vec
+            rows.append(row)
+
+        if self._use_milvus and self._client is not None:
+            # 注意：sparse_vector 由 Milvus BM25 Function 自动从 content 计算，无需传入
+            self._client.upsert(collection_name=self.collection_name, data=rows)
+            try:
+                self._client.flush(self.collection_name)
+            except Exception:
+                pass
+            logger.info("Milvus 知识库 [%s] 写入 %d 个文档片段", self.collection_name, len(rows))
+        else:
+            for row in rows:
+                self._memory_docs[row["id"]] = row
+            logger.info("内存降级知识库写入 %d 个文档片段", len(rows))
+
+        return len(rows)
 
     async def add_documents_async(self, documents: List[Dict[str, Any]]) -> int:
         return await asyncio.to_thread(self.add_documents, documents)
+
+    # ── 分层多路混合检索 ──────────────────────────────────────────────────────
 
     def search(
         self,
@@ -132,39 +340,21 @@ class KnowledgeBase:
         subject: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        多路混合召回（ChromaDB 向量召回 + 词法关键词召回 + RRF 融合）。
-
-        支持按 layer（textbook/homework_bank/exam_guide/course_catalog）与 subject 过滤；
-        若单层召回不足则自动补充跨层召回。
+        多路混合召回：
+          - Milvus 模式：Dense (HNSW + COSINE) + Sparse (BM25) + 原生 RRFRanker(k=60)
+          - 离线降级模式：本地余弦向量召回 + 词法召回 + _rrf_fuse
+        支持按 layer（Partition Key）与 subject 标量过滤；单层召回不足时自动跨层补充。
         """
         query = (query or "").strip()
         if not query:
             return []
 
-        target_layers = (
-            [self._normalize_layer(layer)]
-            if layer and layer in VALID_LAYERS
-            else list(VALID_LAYERS)
-        )
+        norm_layer = self._normalize_layer(layer) if layer and layer in VALID_LAYERS else None
+        norm_subject = (subject or "").strip() or None
 
-        # 路 1：ChromaDB 向量召回
-        vector_hits = self._vector_recall(query, target_layers, subject=subject, limit=max(top_k * 2, 8))
-        if len(vector_hits) < top_k and layer in VALID_LAYERS:
-            # 指定分层不足时，跨层补充召回避免漏召
-            other_layers = [l for l in VALID_LAYERS if l not in target_layers]
-            vector_hits.extend(self._vector_recall(query, other_layers, subject=None, limit=top_k))
-
-        # 路 2：词法/术语匹配召回
-        lexical_hits = self._lexical_recall(
-            query,
-            target_layers=target_layers if layer in VALID_LAYERS else None,
-            subject=subject,
-            limit=max(top_k * 2, 8),
-        )
-
-        # RRF（Reciprocal Rank Fusion）融合
-        fused = self._rrf_fuse(vector_hits, lexical_hits, top_k=top_k)
-        return fused
+        if self._use_milvus and self._client is not None:
+            return self._search_milvus(query, top_k=top_k, layer=norm_layer, subject=norm_subject)
+        return self._search_memory(query, top_k=top_k, layer=norm_layer, subject=norm_subject)
 
     async def search_async(
         self,
@@ -175,75 +365,179 @@ class KnowledgeBase:
     ) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self.search, query, top_k, layer, subject)
 
-    @property
-    def doc_count(self) -> int:
-        return sum(col.count() for col in self._collections.values())
-
-    async def doc_count_async(self) -> int:
-        return await asyncio.to_thread(lambda: self.doc_count)
-
-    def layer_stats(self) -> Dict[str, int]:
-        return {layer: col.count() for layer, col in self._collections.items()}
-
-    async def layer_stats_async(self) -> Dict[str, int]:
-        return await asyncio.to_thread(self.layer_stats)
-
-    # ── MCP 工具 handler ─────────────────────────────────────────────────────
-
-    async def search_handler(self, params: Dict[str, Any], context: Any) -> List[Dict[str, Any]]:
-        query = str(params.get("query", "")).strip()
-        top_k = int(params.get("top_k", 5) or 5)
-        layer = params.get("layer")
-        subject = params.get("subject")
-        return await self.search_async(query, top_k=top_k, layer=layer, subject=subject)
-
-    # ── 多路召回内部实现 ──────────────────────────────────────────────────────
-
-    def _vector_recall(
+    def _search_milvus(
         self,
         query: str,
+        top_k: int,
+        layer: Optional[str],
+        subject: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        query_vec = self._embedding.embed_text(query)
+        primary_expr = self._build_filter_expr(layer=layer, subject=subject)
+
+        hits = self._run_milvus_query(query, query_vec, top_k=top_k, filter_expr=primary_expr)
+
+        # 若按 subject 过滤未命中，放宽 subject 约束重试本层
+        if not hits and subject:
+            relaxed_expr = self._build_filter_expr(layer=layer, subject=None)
+            hits = self._run_milvus_query(query, query_vec, top_k=top_k, filter_expr=relaxed_expr)
+
+        # 指定知识层召回不足时，跨层补充避免漏召
+        if len(hits) < top_k and layer:
+            cross_expr = f'layer != "{escape_milvus_str(layer)}"'
+            extra = self._run_milvus_query(query, query_vec, top_k=top_k, filter_expr=cross_expr)
+            seen_ids = {h.get("id") for h in hits if h.get("id")}
+            for item in extra:
+                if item.get("id") not in seen_ids:
+                    hits.append(item)
+                    seen_ids.add(item.get("id"))
+                if len(hits) >= top_k:
+                    break
+
+        return hits[:top_k]
+
+    def _run_milvus_query(
+        self,
+        query: str,
+        query_vec: List[float],
+        top_k: int,
+        filter_expr: str,
+    ) -> List[Dict[str, Any]]:
+        assert self._client is not None
+        recall_limit = max(top_k * 2, 8)
+
+        if self._hybrid_enabled and AnnSearchRequest is not None and RRFRanker is not None:
+            try:
+                dense_req = AnnSearchRequest(
+                    data=[query_vec],
+                    anns_field="dense_vector",
+                    param={"metric_type": "COSINE", "params": {"ef": 64}},
+                    limit=recall_limit,
+                    expr=filter_expr or None,
+                )
+                sparse_req = AnnSearchRequest(
+                    data=[query],
+                    anns_field="sparse_vector",
+                    param={"metric_type": "BM25"},
+                    limit=recall_limit,
+                    expr=filter_expr or None,
+                )
+                raw = self._client.hybrid_search(
+                    collection_name=self.collection_name,
+                    reqs=[dense_req, sparse_req],
+                    ranker=RRFRanker(k=60),
+                    limit=top_k,
+                    output_fields=self.OUTPUT_FIELDS,
+                )
+                return self._format_milvus_hits(raw, recall_paths=["milvus_dense", "milvus_bm25"])
+            except Exception as ex:
+                logger.warning("Milvus hybrid_search 失败，回退至单路稠密向量检索: %s", ex)
+
+        search_kwargs: Dict[str, Any] = {
+            "collection_name": self.collection_name,
+            "data": [query_vec],
+            "anns_field": "dense_vector",
+            "limit": top_k,
+            "search_params": {"metric_type": "COSINE", "params": {"ef": 64}},
+            "output_fields": self.OUTPUT_FIELDS,
+        }
+        if filter_expr:
+            search_kwargs["filter"] = filter_expr
+
+        raw = self._client.search(**search_kwargs)
+        return self._format_milvus_hits(raw, recall_paths=["milvus_dense"])
+
+    @staticmethod
+    def _format_milvus_hits(raw_results: Any, recall_paths: List[str]) -> List[Dict[str, Any]]:
+        if not raw_results:
+            return []
+        first_batch = raw_results[0] if isinstance(raw_results, list) and raw_results else []
+        formatted: List[Dict[str, Any]] = []
+        for hit in first_batch:
+            if not isinstance(hit, dict):
+                continue
+            entity = hit.get("entity") if isinstance(hit.get("entity"), dict) else hit
+            score_raw = hit.get("distance", hit.get("score", 0.0))
+            try:
+                score = round(float(score_raw), 4)
+            except (TypeError, ValueError):
+                score = 0.0
+            formatted.append({
+                "id": entity.get("id", hit.get("id", "")),
+                "title": entity.get("title", ""),
+                "content": entity.get("content", ""),
+                "layer": entity.get("layer", "textbook"),
+                "subject": entity.get("subject", "通用"),
+                "score": score,
+                "chunk": entity.get("chunk_index", 0),
+                "recall_paths": list(recall_paths),
+            })
+        return formatted
+
+    @staticmethod
+    def _build_filter_expr(layer: Optional[str] = None, subject: Optional[str] = None) -> str:
+        clauses: List[str] = []
+        if layer and layer in VALID_LAYERS:
+            clauses.append(f'layer == "{escape_milvus_str(layer)}"')
+        if subject:
+            clauses.append(f'subject == "{escape_milvus_str(subject)}"')
+        return " and ".join(clauses)
+
+    # ── 离线内存降级混合检索 ──────────────────────────────────────────────────
+
+    def _search_memory(
+        self,
+        query: str,
+        top_k: int,
+        layer: Optional[str],
+        subject: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        target_layers = [layer] if layer in VALID_LAYERS else list(VALID_LAYERS)
+        query_vec = self._embedding.embed_text(query)
+
+        vector_hits = self._memory_vector_recall(query_vec, target_layers, subject=subject, limit=max(top_k * 2, 8))
+        if not vector_hits and subject:
+            vector_hits = self._memory_vector_recall(query_vec, target_layers, subject=None, limit=max(top_k * 2, 8))
+        if len(vector_hits) < top_k and layer in VALID_LAYERS:
+            other_layers = [l for l in VALID_LAYERS if l not in target_layers]
+            vector_hits.extend(self._memory_vector_recall(query_vec, other_layers, subject=None, limit=top_k))
+
+        lexical_hits = self._memory_lexical_recall(
+            query,
+            target_layers=target_layers if layer in VALID_LAYERS else None,
+            subject=subject,
+            limit=max(top_k * 2, 8),
+        )
+        return self._rrf_fuse(vector_hits, lexical_hits, top_k=top_k)
+
+    def _memory_vector_recall(
+        self,
+        query_vec: List[float],
         layers: List[str],
         subject: Optional[str],
         limit: int,
     ) -> List[Dict[str, Any]]:
         candidates: List[Dict[str, Any]] = []
-        for layer_name in layers:
-            col = self._collections.get(layer_name)
-            if col is None:
+        for row in self._memory_docs.values():
+            if row["layer"] not in layers:
                 continue
-            count = col.count()
-            if count == 0:
+            if subject and row["subject"] != subject:
                 continue
-            n_results = min(limit, count)
-            query_kwargs: Dict[str, Any] = {
-                "query_texts": [query],
-                "n_results": n_results,
-            }
-            if subject:
-                query_kwargs["where"] = {"subject": subject}
-            try:
-                results = col.query(**query_kwargs)
-            except Exception:
-                # 若按 subject 过滤无匹配或底层报错，退回无过滤查询
-                results = col.query(query_texts=[query], n_results=n_results)
-
-            docs = (results.get("documents") or [[]])[0]
-            metas = (results.get("metadatas") or [[]])[0]
-            dists = (results.get("distances") or [[]])[0]
-            for doc, meta, dist in zip(docs, metas, dists):
-                candidates.append({
-                    "title": meta.get("title", ""),
-                    "content": doc,
-                    "layer": meta.get("layer", layer_name),
-                    "subject": meta.get("subject", "通用"),
-                    "score": round(max(0.0, 1.0 - float(dist)), 4),
-                    "chunk": meta.get("chunk_index", 0),
-                    "recall_path": "vector",
-                })
+            sim = cosine_similarity(query_vec, row["dense_vector"])
+            candidates.append({
+                "id": row["id"],
+                "title": row["title"],
+                "content": row["content"],
+                "layer": row["layer"],
+                "subject": row["subject"],
+                "score": round(max(0.0, sim), 4),
+                "chunk": row["chunk_index"],
+                "recall_path": "vector",
+            })
         candidates.sort(key=lambda x: x["score"], reverse=True)
         return candidates[:limit]
 
-    def _lexical_recall(
+    def _memory_lexical_recall(
         self,
         query: str,
         target_layers: Optional[List[str]] = None,
@@ -255,7 +549,7 @@ class KnowledgeBase:
             return []
 
         scored: List[Tuple[float, Dict[str, Any]]] = []
-        for item in self._lexical_docs:
+        for item in self._memory_docs.values():
             if target_layers and item["layer"] not in target_layers:
                 continue
             if subject and subject != item["subject"] and subject not in item["title"]:
@@ -273,18 +567,91 @@ class KnowledgeBase:
                 scored.append((
                     hit_score,
                     {
+                        "id": item["id"],
                         "title": item["title"],
                         "content": item["content"],
                         "layer": item["layer"],
                         "subject": item["subject"],
                         "score": norm_score,
-                        "chunk": item["chunk"],
+                        "chunk": item["chunk_index"],
                         "recall_path": "lexical",
                     },
                 ))
 
         scored.sort(key=lambda x: x[0], reverse=True)
         return [entry for _, entry in scored[:limit]]
+
+    # ── 统计与运维元信息 ──────────────────────────────────────────────────────
+
+    @property
+    def doc_count(self) -> int:
+        if self._use_milvus and self._client is not None:
+            try:
+                res = self._client.query(
+                    collection_name=self.collection_name,
+                    filter="",
+                    output_fields=["count(*)"],
+                )
+                if res and isinstance(res, list) and isinstance(res[0], dict):
+                    return int(res[0].get("count(*)", 0))
+            except Exception:
+                try:
+                    stats = self._client.get_collection_stats(self.collection_name)
+                    return int(stats.get("row_count", 0))
+                except Exception:
+                    return 0
+        return len(self._memory_docs)
+
+    async def doc_count_async(self) -> int:
+        return await asyncio.to_thread(lambda: self.doc_count)
+
+    def layer_stats(self) -> Dict[str, int]:
+        counts = {layer: 0 for layer in VALID_LAYERS}
+        if self._use_milvus and self._client is not None:
+            for layer in VALID_LAYERS:
+                try:
+                    res = self._client.query(
+                        collection_name=self.collection_name,
+                        filter=f'layer == "{escape_milvus_str(layer)}"',
+                        output_fields=["count(*)"],
+                    )
+                    if res and isinstance(res, list) and isinstance(res[0], dict):
+                        counts[layer] = int(res[0].get("count(*)", 0))
+                except Exception as ex:
+                    logger.warning("查询 Milvus 分层统计失败 [%s]: %s", layer, ex)
+            return counts
+
+        for row in self._memory_docs.values():
+            layer = row.get("layer", self.DEFAULT_LAYER)
+            if layer in counts:
+                counts[layer] += 1
+        return counts
+
+    async def layer_stats_async(self) -> Dict[str, int]:
+        return await asyncio.to_thread(self.layer_stats)
+
+    def backend_info(self) -> Dict[str, Any]:
+        return {
+            "backend": "milvus" if self._use_milvus else "memory_fallback",
+            "milvus_uri": self.milvus_uri if self._use_milvus else None,
+            "collection": self.collection_name,
+            "hybrid_search": self._hybrid_enabled if self._use_milvus else True,
+            "partition_key": "layer",
+            "dense_index": "HNSW (COSINE)",
+            "sparse_index": "SPARSE_INVERTED_INDEX (BM25)" if self._hybrid_enabled else "none",
+            "embedding": self._embedding.info(),
+        }
+
+    # ── MCP 工具 handler ─────────────────────────────────────────────────────
+
+    async def search_handler(self, params: Dict[str, Any], context: Any) -> List[Dict[str, Any]]:
+        query = str(params.get("query", "")).strip()
+        top_k = int(params.get("top_k", 5) or 5)
+        layer = params.get("layer")
+        subject = params.get("subject")
+        return await self.search_async(query, top_k=top_k, layer=layer, subject=subject)
+
+    # ── RRF 融合与切分辅助 ────────────────────────────────────────────────────
 
     @staticmethod
     def _rrf_fuse(
@@ -299,7 +666,9 @@ class KnowledgeBase:
         paths: Dict[str, List[str]] = {}
 
         def _doc_key(item: Dict[str, Any]) -> str:
-            return hashlib.md5(f"{item.get('layer')}|{item.get('title')}|{item.get('content', '')[:80]}".encode("utf-8")).hexdigest()
+            return hashlib.md5(
+                f"{item.get('layer')}|{item.get('title')}|{item.get('content', '')[:80]}".encode("utf-8")
+            ).hexdigest()
 
         for rank, item in enumerate(vector_hits, start=1):
             key = _doc_key(item)
@@ -333,29 +702,8 @@ class KnowledgeBase:
         for chunk in chinese_chunks:
             bigrams.append(chunk)
             for i in range(len(chunk) - 1):
-                bigrams.append(chunk[i:i + 2])
+                bigrams.append(chunk[i : i + 2])
         return list(dict.fromkeys(words + bigrams))
-
-    def _rebuild_lexical_index(self) -> None:
-        self._lexical_docs = []
-        for layer, col in self._collections.items():
-            try:
-                raw = col.get()
-                ids = raw.get("ids") or []
-                docs = raw.get("documents") or []
-                metas = raw.get("metadatas") or []
-                for doc_id, doc, meta in zip(ids, docs, metas):
-                    meta = meta or {}
-                    self._lexical_docs.append({
-                        "id": doc_id,
-                        "title": meta.get("title", ""),
-                        "content": doc,
-                        "layer": meta.get("layer", layer),
-                        "subject": meta.get("subject", "通用"),
-                        "chunk": meta.get("chunk_index", 0),
-                    })
-            except Exception as ex:
-                logger.warning(f"重建词法索引失败 [{layer}]: {ex}")
 
     @classmethod
     def _normalize_layer(cls, layer: Optional[str]) -> str:
@@ -555,4 +903,4 @@ class KnowledgeBase:
             },
         ]
         self.add_documents(default_docs)
-        logger.info(f"已导入默认教育分层知识库: {len(default_docs)} 篇文档")
+        logger.info("已导入默认教育分层知识库: %d 篇文档", len(default_docs))
