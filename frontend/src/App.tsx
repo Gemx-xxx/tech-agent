@@ -43,12 +43,7 @@ export function App() {
     checkHealth(apiBase);
   }, [apiBase]);
 
-  const effectiveAgents =
-    demoMode && Object.keys(agentStats).length === 0
-      ? MOCK_HEALTH.agents
-      : demoMode
-      ? MOCK_HEALTH.agents
-      : agentStats;
+  const effectiveAgents = demoMode ? MOCK_HEALTH.agents : agentStats;
 
   return (
     <>
@@ -62,11 +57,26 @@ export function App() {
               <Cpu size={20} color="#7dd3fc" />
             </div>
             <div>
-              <div className="font-display" style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.02em" }}>
-                知路 ZhiLu <span style={{ color: "#38bdf8" }}>3D Studio</span>
+              <div
+                className="font-display"
+                style={{
+                  fontSize: 18,
+                  fontWeight: 700,
+                  letterSpacing: "-0.02em",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <span>
+                  知路 ZhiLu <span style={{ color: "#38bdf8" }}>v3.0</span>
+                </span>
+                <span className="badge badge-cyan font-mono" style={{ fontSize: 10 }}>
+                  Milvus 2.5 Hybrid RAG
+                </span>
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                多 Agent 智能教育辅导平台 · WebGL 神经拓扑可视化
+                7 大教育专职 Agent 协同辅导平台 · 三层学情记忆 · WebGL 3D 拓扑
               </div>
             </div>
           </div>
@@ -78,7 +88,7 @@ export function App() {
               onClick={() => setActiveTab("chat")}
             >
               <MessageSquareCode size={15} />
-              3D 对话中枢
+              3D 辅导中枢
             </button>
             <button
               type="button"
@@ -86,7 +96,7 @@ export function App() {
               onClick={() => setActiveTab("knowledge")}
             >
               <Database size={15} />
-              知识库 RAG
+              Milvus 分层知识库
             </button>
             <button
               type="button"
@@ -102,7 +112,7 @@ export function App() {
               onClick={() => setActiveTab("skills")}
             >
               <Award size={15} />
-              Skills & 评测
+              Skills & 120题评测
             </button>
           </nav>
 
@@ -137,7 +147,7 @@ export function App() {
                 background: demoMode ? "rgba(251,191,36,0.14)" : undefined,
               }}
               onClick={() => setDemoMode((v) => !v)}
-              title="当本地尚未启动 Redis / API Key 时，可先开启离线演示体验 3D 路由与界面"
+              title="当本地尚未启动 Redis / Milvus / API Key 时，可开启离线演示完整体验 7 大 Agent 路由、Milvus 混合检索与评测界面"
             >
               <Sparkles size={14} color={demoMode ? "#fbbf24" : "#38bdf8"} />
               {demoMode ? "退出离线演示" : "离线 3D 演示"}
@@ -159,7 +169,12 @@ export function App() {
                 placeholder="/api 或 http://localhost:8000"
                 title="后端 API 地址（默认 /api 由 Vite 代理到 127.0.0.1:8000）"
               />
-              <button type="submit" className="btn-ghost" style={{ padding: "6px 10px" }} title="连接并检测 /health">
+              <button
+                type="submit"
+                className="btn-ghost"
+                style={{ padding: "6px 10px" }}
+                title="连接并检测 /health"
+              >
                 <PlugZap size={14} />
               </button>
             </form>
