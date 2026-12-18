@@ -1,7 +1,7 @@
 """
-知路教育辅导平台 —— LangGraph 全局编排状态定义
+知路教育辅导平台 —— LangGraph 全局编排状态定义（含 Reflexion 反思环与纠偏状态）
 
-所有字段均为 JSON 可序列化基础类型，确保与 MemorySaver / SqliteSaver / PostgresSaver
+所有字段均为 JSON 可序列化基础类型，确保与 MemorySaver / RedisSaver / PostgresSaver
 等 LangGraph Checkpointer 完全兼容，支持 interrupt() 暂停与 Command(resume=...) 恢复。
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ def _append_or_reset(
 ) -> List[Any]:
     """
     并行分支（Send fan-out）安全合并 reducer：
-      - 传入 None 表示清空（用于同 thread_id 新一轮重置）
+      - 传入 None 表示清空（用于同 thread_id 新一轮或 Reflexion 重试前重置）
       - 传入 list 时按顺序拼接
     """
     if right is None:
@@ -38,7 +38,7 @@ class AgentExecutionPayload(TypedDict, total=False):
 
 
 class ZhiLuGraphState(TypedDict, total=False):
-    """知路多 Agent LangGraph 编排状态。"""
+    """知路多 Agent LangGraph 编排状态（覆盖主链路、人工审批与 Reflexion 闭环）。"""
 
     # ── 请求基础信息 ──────────────────────────────────────────────────────────
     request_id: str
@@ -46,12 +46,13 @@ class ZhiLuGraphState(TypedDict, total=False):
     conv_id: str
     thread_id: str
     message: str
+    effective_message: str           # 纠偏场景下融合上一轮主题后的检索/路由文本
 
     # ── 上下文与记忆 ──────────────────────────────────────────────────────────
     context: str                     # 调用方预填上下文（可选）
     memory_context: str              # memory_read 节点读取的三层学情记忆文本
     rag_context: str                 # rag 节点检索的分层知识库片段文本
-    full_context: str                # 合并后的完整上下文（记忆 + 知识库）
+    full_context: str                # 合并后的完整上下文（记忆 + 知识库 + 反思经验/负约束）
     history: List[Dict[str, str]]    # 最近工作记忆对话历史
 
     # ── 意图识别与教育参数 ────────────────────────────────────────────────────
@@ -65,9 +66,14 @@ class ZhiLuGraphState(TypedDict, total=False):
     # ── 意图门控分层 RAG 元信息 ───────────────────────────────────────────────
     knowledge_used: bool
     knowledge_layer: Optional[str]
+    rag_attempted: bool
+    rag_relaxed: bool
+    rag_top_score: float
+    rag_fallback_used: bool
 
     # ── 路由与多 Agent 协作决策 ───────────────────────────────────────────────
     needs_clarification: bool
+    clarification_message: str
     primary_agent: Optional[str]
     supporting_agents: List[str]
     routing_reason: str
@@ -78,6 +84,23 @@ class ZhiLuGraphState(TypedDict, total=False):
     human_approval_decision: Optional[Dict[str, Any]]
     approval_redirect_agent: Optional[str]
     approval_note: str
+
+    # ── Reflexion 反思自检、经验召回与纠偏状态 ────────────────────────────────
+    enable_reflexion: bool
+    is_correction_turn: bool
+    recalled_lessons: List[str]
+    negative_constraints: List[str]
+    excluded_agents: List[str]
+    reflection_note: str
+    generalized_lesson: str
+    first_draft_response: str
+    retry_count: int
+    max_retries: int
+    quality_passed: bool
+    quality_failure_reason: str
+    quality_trigger_source: str
+    quality_fix_instruction: str
+    quality_retry_target: str        # "rag" | "router" | ""
 
     # ── 并行 Agent 执行结果汇总（Send 扇出 reducer）────────────────────────────
     agent_responses: Annotated[List[AgentExecutionPayload], _append_or_reset]

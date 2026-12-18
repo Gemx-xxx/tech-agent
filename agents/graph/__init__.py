@@ -1,8 +1,9 @@
-"""知路教育辅导平台 —— LangGraph 多 Agent 编排子包。"""
+"""知路教育辅导平台 —— LangGraph 多 Agent + Reflexion 编排子包。"""
 from agents.graph.agent_subgraph import run_agent_tool_subgraph
 from agents.graph.builder import AGENT_NODE_PREFIX, agent_node_name, build_zhilu_graph
 from agents.graph.nodes import (
     build_knowledge_context,
+    build_knowledge_context_with_meta,
     preferred_knowledge_layer,
     should_use_knowledge,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "ZhiLuGraphState",
     "agent_node_name",
     "build_knowledge_context",
+    "build_knowledge_context_with_meta",
     "build_langchain_tools",
     "build_zhilu_graph",
     "preferred_knowledge_layer",

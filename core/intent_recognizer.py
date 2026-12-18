@@ -54,6 +54,7 @@ class IntentCategory(Enum):
     GREETING           = "greeting"            # 问候/开场
     FEEDBACK           = "feedback"            # 学习反馈/好评
     COMPLAINT          = "complaint"           # 学习受挫/体验抱怨
+    CORRECTION         = "correction"          # 指出上一轮答非所问/答偏，要求纠偏重答
     ESCALATION         = "escalation"          # 要求升级/教务处理
     HUMAN_HANDOFF      = "human_handoff"       # 转人工名师/班主任
     OTHER              = "other"               # 其他/需澄清
@@ -170,6 +171,11 @@ _TEMPLATES: Dict[IntentCategory, List[str]] = {
         "这套题怎么这么难，学不下去了",
         "之前给的推荐不适合我的基础",
     ],
+    IntentCategory.CORRECTION: [
+        "你刚刚答非所问了，没有答到点子上",
+        "我不是问这个，你理解错我意思了，换种讲法吧",
+        "刚才回答跑题了，能不能更通俗地重新解释一下",
+    ],
     IntentCategory.ESCALATION: [
         "我需要教务老师介入处理课程退换和分班问题",
         "这个问题太复杂了，帮我升级给教研专家",
@@ -193,6 +199,7 @@ _SPECIFIC_INTENTS = {
     IntentCategory.EXAM_STRATEGY,
     IntentCategory.COURSE_MATCHING,
     IntentCategory.LEARNING_PATH,
+    IntentCategory.CORRECTION,
     IntentCategory.HUMAN_HANDOFF,
 }
 
@@ -384,6 +391,7 @@ class IntentRecognizer:
 - 日程/周计划规划优先返回 schedule_planning，薄弱点/错题复盘计划优先返回 weakness_review
 - 考纲/题型/分值咨询优先返回 exam_syllabus，备考冲刺策略优先返回 exam_strategy
 - 选课对比匹配优先返回 course_matching，体系化进阶路线优先返回 learning_path
+- 指出上一轮AI回答跑题、答非所问或要求换种讲法优先返回 correction
 - 明确要求真人老师/班主任优先返回 human_handoff
 
 示例:
@@ -438,6 +446,7 @@ class IntentRecognizer:
         msg = message.lower()
         specific_patterns = {
             IntentCategory.HUMAN_HANDOFF:      ["转人工", "真人老师", "找班主任", "人工助教", "一对一人工", "人工客服"],
+            IntentCategory.CORRECTION:         ["答非所问", "没答到点上", "没有答到点", "回答跑题", "答偏了", "我不是问这个", "你理解错了", "你没听懂", "换种讲法", "换个讲法", "讲得太抽象", "再通俗点"],
             IntentCategory.FORMULA_DERIVATION: ["推导", "证明公式", "公式怎么来", "公式区别", "推导过程"],
             IntentCategory.CONCEPT_EXPLAIN:    ["什么是", "怎么理解", "几何意义", "物理意义", "原理是什么", "通俗解释", "区别是什么", "含义"],
             IntentCategory.ERROR_DIAGNOSIS:    ["哪一步错", "哪里错了", "错因", "批改", "改错", "为什么算错", "错题分析", "答案不对"],

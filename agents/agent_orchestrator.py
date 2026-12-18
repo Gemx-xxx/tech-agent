@@ -184,6 +184,11 @@ class OrchestratorResult:
     interrupted:          bool = False
     interrupt_payload:    Optional[Dict[str, Any]] = None
     thread_id:            str = ""
+    # Reflexion 反思自检与经验召回元信息
+    reflexion_retried:    bool = False
+    recalled_lessons:     List[str] = field(default_factory=list)
+    reflection_lesson:    str = ""
+    quality_passed:       bool = True
 
 
 @dataclass
@@ -701,9 +706,13 @@ class AgentOrchestrator:
         rag_tool_manager: Optional[Any] = None,
         embedding_service: Optional[Any] = None,
         memory_manager: Optional[Any] = None,
+        reflection_memory: Optional[Any] = None,
+        bad_case_store: Optional[Any] = None,
         checkpointer: Optional[Any] = None,
         llm_provider: Optional[str] = None,
         use_langchain_model: bool = True,
+        critic_chat_model: Optional[Any] = None,
+        enable_llm_critic: Optional[bool] = None,
     ):
         self._api_key = api_key
         self._base_url = base_url
@@ -726,6 +735,25 @@ class AgentOrchestrator:
         self._skill_manager = skill_manager
         self._memory_manager = memory_manager
         self._rag_tool_manager = rag_tool_manager
+        self._reflection_memory = reflection_memory
+        self._bad_case_store = bad_case_store
+
+        llm_critic_enabled = (
+            _env_bool("REFLEXION_LLM_CRITIC_ENABLED", True)
+            if enable_llm_critic is None
+            else bool(enable_llm_critic)
+        )
+        if critic_chat_model is not None:
+            self._critic_chat_model = critic_chat_model
+        elif llm_critic_enabled and use_langchain_model:
+            critic_model_name = os.getenv("REFLEXION_CRITIC_MODEL", "").strip() or model
+            self._critic_chat_model = self._build_optional_chat_model(
+                model=critic_model_name,
+                temperature=0.0,
+                max_tokens=320,
+            )
+        else:
+            self._critic_chat_model = None
 
         composer_chat_model = self._build_optional_chat_model(
             model=model,
@@ -759,6 +787,8 @@ class AgentOrchestrator:
             request_cls=Request,
             get_memory_manager=lambda: self._memory_manager,
             get_rag_tool_manager=lambda: self._rag_tool_manager,
+            get_reflection_memory=lambda: self._reflection_memory,
+            get_bad_case_store=lambda: self._bad_case_store,
             checkpointer=checkpointer,
         )
 
@@ -836,6 +866,19 @@ class AgentOrchestrator:
         self._rag_tool_manager = rag_tool_manager
         self.set_shared_tools(build_shared_rag_tools(rag_tool_manager))
 
+    def set_reflection_memory(self, reflection_memory: Optional[Any]) -> None:
+        self._reflection_memory = reflection_memory
+
+    def set_bad_case_store(self, bad_case_store: Optional[Any]) -> None:
+        self._bad_case_store = bad_case_store
+
+    def set_critic_chat_model(self, critic_chat_model: Optional[Any]) -> None:
+        self._critic_chat_model = critic_chat_model
+
+    def learn_intent(self, message: str, expected_intent: IntentCategory) -> None:
+        """在线纠正意图识别模板并清除缓存。"""
+        self._intent_recognizer.learn(message, expected_intent)
+
     def get_graph_mermaid(self) -> str:
         """导出当前 LangGraph 状态图的 Mermaid 拓扑定义，供调试与前端/文档可视化。"""
         return self._graph.get_graph().draw_mermaid()
@@ -861,6 +904,8 @@ class AgentOrchestrator:
             "tool_calls": list(result.tool_traces),
             "escalated": result.escalated,
             "interrupted": result.interrupted,
+            "reflexion_retried": result.reflexion_retried,
+            "quality_passed": result.quality_passed,
             "graph_trace": list(result.graph_trace),
             "latency_ms": round(result.latency_ms, 1),
         }
@@ -891,12 +936,15 @@ class AgentOrchestrator:
         require_approval = bool(
             req.require_human_approval or _env_bool("LANGGRAPH_HUMAN_APPROVAL_ENABLED", False)
         )
+        enable_reflexion = _env_bool("REFLEXION_ENABLED", True)
+        max_retries = max(0, min(2, _env_int("REFLEXION_MAX_RETRIES", 1)))
         return {
             "request_id": req.request_id,
             "user_id": req.user_id,
             "conv_id": req.conv_id,
             "thread_id": thread_id,
             "message": req.message,
+            "effective_message": req.message,
             "context": req.context or "",
             "memory_context": "",
             "rag_context": "",
@@ -910,7 +958,12 @@ class AgentOrchestrator:
             "entities": dict(req.entities or {}),
             "knowledge_used": False,
             "knowledge_layer": None,
+            "rag_attempted": False,
+            "rag_relaxed": False,
+            "rag_top_score": 0.0,
+            "rag_fallback_used": False,
             "needs_clarification": False,
+            "clarification_message": "",
             "primary_agent": None,
             "supporting_agents": [],
             "routing_reason": "",
@@ -919,6 +972,21 @@ class AgentOrchestrator:
             "human_approval_decision": None,
             "approval_redirect_agent": None,
             "approval_note": "",
+            "enable_reflexion": enable_reflexion,
+            "is_correction_turn": False,
+            "recalled_lessons": [],
+            "negative_constraints": [],
+            "excluded_agents": [],
+            "reflection_note": "",
+            "generalized_lesson": "",
+            "first_draft_response": "",
+            "retry_count": 0,
+            "max_retries": max_retries,
+            "quality_passed": True,
+            "quality_failure_reason": "",
+            "quality_trigger_source": "",
+            "quality_fix_instruction": "",
+            "quality_retry_target": "",
             "agent_responses": None,
             "final_response": "",
             "escalated": False,
@@ -1005,6 +1073,10 @@ class AgentOrchestrator:
             interrupted=interrupt_payload is not None,
             interrupt_payload=interrupt_payload,
             thread_id=thread_id,
+            reflexion_retried=int(state.get("retry_count", 0)) > 0,
+            recalled_lessons=list(state.get("recalled_lessons") or []),
+            reflection_lesson=str(state.get("generalized_lesson", "") or ""),
+            quality_passed=bool(state.get("quality_passed", True)),
         )
 
     async def run(
