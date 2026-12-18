@@ -18,8 +18,13 @@
    - **Dense (HNSW/COSINE) + Sparse (BM25) + 原生 RRF 融合 + LLM 重排**：利用 Milvus 2.5+ 内置中文分词器与 BM25 Function 自动生成稀疏向量，与 `bge-m3` 稠密向量通过原生 `RRFRanker(k=60)` 融合后再由 LLM Rerank 精排。
    - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
-4. **LangGraph 多 Agent 状态图编排 & 7 大教育专职 Agent 并行协同** (`agents/agent_orchestrator.py`, `agents/graph/`, `agents/tools.py`, `core/langchain_llm.py`)
-   - **局部替换、复用核心 Service**：编排层升级为 LangGraph `StateGraph`（`memory_read → intent → (clarification | rag → router → [human_approval(interrupt)] → 7 大专职 Agent Send 并行扇出 → composer) → memory_write`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+4. **LangGraph 多 Agent 状态图编排、7 大专职 Agent 并行协同 & Reflexion 反思闭环** (`agents/agent_orchestrator.py`, `agents/graph/`, `agents/tools.py`, `core/langchain_llm.py`, `memory/reflection_memory.py`)
+   - **局部替换、复用核心 Service**：编排层升级为 LangGraph 有环 `StateGraph`（`memory_read → intent → (correction_diagnose | clarification | rag → router → [human_approval(interrupt)] → reflection_recall → 7 大专职 Agent Send 并行扇出 → composer → quality_gate → [reflect 回流重试] → memory_write)`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+   - **Reflexion 反思与 Bad Case 闭环**：
+     - 新增 `CORRECTION` 纠偏意图（`correction_diagnose` 节点自动记录 P0 Bad Case，区分歧义澄清与可行动重路由）；
+     - `quality_gate` 两级漏斗偏差检查（第一级 0 Token 硬指标拦截合规/RAG低分/截断，第二级对灰色区间按需触发轻量二元 Checklist LLM 裁判）；
+     - `reflect` 节点生成当场纠偏指令与跨轮泛化教训，严格限次（`max_retries=1`）回流重试；仅当重试验证通过后才将教训写入 Milvus 反思经验库（`zhilu_reflection_memory`，防自我污染），供后续会话通过 `reflection_recall` 自动召回避坑；
+     - 提供 `POST /feedback`、`GET /bad-cases`、`POST /bad-cases/{case_id}/verify`、`GET /reflections` 完整闭环接口。
    - `GeneralAgent`：通用学习导诊与学情分流（`inspect_request_context`, `suggest_learning_fields`）
    - `KnowledgeQAAgent`：知识点答疑专家（`lookup_concept_card`, `build_concept_comparison`）
    - `HomeworkTutorAgent`：苏格拉底式作业辅导导师（`decompose_homework_problem`, `diagnose_student_mistake`）
@@ -51,6 +56,7 @@ scripts/test_deepseek_langgraph.py DeepSeek + LangGraph bind_tools & 流式兼�
 mcp/knowledge_base.py           Milvus 2.5+ 强 Schema 分层知识库 + Dense/BM25 原生混合检索 (RRF)
 mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
 memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 情景向量记忆 / 并发安全学情画像）
+memory/reflection_memory.py     Reflexion 跨会话反思经验库（Milvus Partition Key）与 Bad Case JSONL 采集池
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
 skills/                         6 大教育动态 Skills (SKILL.md)
@@ -100,6 +106,9 @@ python -m pytest -v
 | `POST /chat/resume` | 恢复被 LangGraph `human_approval(interrupt)` 暂停的人工升级审批检查点 |
 | `POST /chat/stream` | SSE 流式输出 LangGraph 各节点执行进度与最终辅导回复 |
 | `GET /graph/mermaid` | 导出当前编译态 LangGraph 状态图的节点清单与 Mermaid 拓扑图 |
+| `POST /feedback` | 提交用户显式点踩/纠偏反馈，自动记录 P0 Bad Case 并支持在线纠正意图模板 |
+| `GET /bad-cases` / `POST /bad-cases/{id}/verify` | 查看 Bad Case 草稿/统计，教研审核确认后一键晋升教训至 Reflexion 经验库 |
+| `GET /reflections` | 查看 Milvus 跨会话 Reflexion 反思经验库中的已验证避坑教训 |
 | `POST /search` | 查询改写 + 分层多路混合召回 + LLM 重排检索接口（支持 `layer` / `subject`） |
 | `POST /knowledge/add` | 批量导入分层教育文档（`textbook` / `homework_bank` / `exam_guide` / `course_catalog`） |
 | `GET /knowledge/stats` | 查看各知识层文档片段统计 |

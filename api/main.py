@@ -56,12 +56,14 @@ BANNER = r"""
 """
 
 # ── 全局组件（lifespan 中初始化）─────────────────────────────────────────────
-_orchestrator  = None
-_memory        = None
-_tool_manager  = None
-_monitor       = None
-_evaluator     = None
-_skill_manager = None
+_orchestrator      = None
+_memory            = None
+_reflection_memory = None
+_bad_case_store    = None
+_tool_manager      = None
+_monitor           = None
+_evaluator         = None
+_skill_manager     = None
 
 
 def _anthropic_cfg() -> Dict[str, Any]:
@@ -80,18 +82,18 @@ def _anthropic_cfg() -> Dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager
+    global _orchestrator, _memory, _reflection_memory, _bad_case_store, _tool_manager, _monitor, _evaluator, _skill_manager
 
     print(BANNER, flush=True)
 
-    from agents.agent_orchestrator import AgentOrchestrator, build_shared_rag_tools
+    from agents.agent_orchestrator import AgentOrchestrator
     from core.embedding import EmbeddingService
-    from core.intent_recognizer import IntentRecognizer
     from core.skill_loader import SkillManager
     from evaluation.evaluator import EndToEndEvaluator
     from mcp.knowledge_base import KnowledgeBase
     from mcp.tool_manager import MCPToolManager, Tool
     from memory.conversation_memory import MemoryManager
+    from memory.reflection_memory import BadCaseStore, ReflectionMemory
     from monitor.performance_monitor import PerformanceMonitor
 
     cfg = _anthropic_cfg()
@@ -104,13 +106,6 @@ async def lifespan(app: FastAPI):
     milvus_token = os.getenv("MILVUS_TOKEN", "")
     milvus_db = os.getenv("MILVUS_DB_NAME", "default")
 
-    recognizer = IntentRecognizer(
-        api_key=cfg["api_key"],
-        base_url=cfg.get("base_url"),
-        model=cfg["model"],
-        embedding_service=embedding_service,
-    )
-
     skills_dir = os.getenv("ECHOMIND_SKILLS_DIR", str(pathlib.Path(_ROOT) / "skills"))
     _skill_manager = SkillManager(
         root_dir=skills_dir,
@@ -118,12 +113,24 @@ async def lifespan(app: FastAPI):
     )
     _skill_manager.load()
 
+    _reflection_memory = ReflectionMemory(
+        milvus_uri=milvus_uri,
+        milvus_token=milvus_token,
+        milvus_db=milvus_db,
+        embedding_service=embedding_service,
+    )
+    _bad_case_store = BadCaseStore(
+        store_path=os.getenv("BAD_CASE_STORE_PATH", "./data/eval/bad_cases.jsonl"),
+    )
+
     _orchestrator = AgentOrchestrator(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
         skill_manager=_skill_manager,
         embedding_service=embedding_service,
+        reflection_memory=_reflection_memory,
+        bad_case_store=_bad_case_store,
     )
 
     _memory = MemoryManager(
@@ -199,7 +206,7 @@ async def lifespan(app: FastAPI):
 
     _evaluator = EndToEndEvaluator(
         orchestrator=_orchestrator,
-        recognizer=recognizer,
+        recognizer=_orchestrator._intent_recognizer,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
@@ -272,6 +279,34 @@ class ChatResponse(BaseModel):
     interrupted:          bool = False
     interrupt_payload:    Optional[Dict[str, Any]] = None
     thread_id:            str = ""
+    reflexion_retried:    bool = False
+    recalled_lessons:     List[str] = Field(default_factory=list)
+    reflection_lesson:    str = ""
+    quality_passed:       bool = True
+
+
+class FeedbackRequest(BaseModel):
+    request_id:       str = ""
+    conv_id:          str = ""
+    user_id:          str = "student_01"
+    message:          str
+    assistant_reply:  str = ""
+    helpful:          bool = False
+    failure_reason:   str = "user_reported_off_topic"
+    comment:          str = ""
+    expected_intent:  Optional[str] = None
+    lesson:           Optional[str] = None
+    primary_agent:    Optional[str] = None
+    subject:          str = "通用"
+
+
+class BadCaseVerifyRequest(BaseModel):
+    status:          str = "verified"  # verified | fixed | dismissed
+    expected_intent: Optional[str] = None
+    lesson:          Optional[str] = None
+    promote_lesson:  bool = True
+    reviewer_note:   str = ""
+    subject:         str = "通用"
 
 
 class ToolTraceResponse(BaseModel):
@@ -306,6 +341,166 @@ async def graph_mermaid():
         "engine": "langgraph",
         "nodes": _orchestrator.get_graph_nodes(),
         "mermaid": _orchestrator.get_graph_mermaid(),
+    }
+
+
+@app.post("/feedback", tags=["Reflexion & BadCase"])
+async def submit_feedback(body: FeedbackRequest):
+    """
+    用户显式反馈入口（点踩 / 纠偏）：
+      - 负反馈（helpful=False）：自动关联 Tool Trace 快照并记录为 P0 Bad Case；
+      - 若附带 expected_intent，同步调用 IntentRecognizer.learn() 在线纠正意图模板；
+      - 若附带人工确认的 lesson，可写入 ReflectionMemory。
+    """
+    if _orchestrator is None:
+        raise HTTPException(503, "服务未就绪")
+
+    trace = _orchestrator.get_tool_trace(body.request_id) if body.request_id else None
+    primary_agent = body.primary_agent or (trace.get("primary_agent") if trace else None) or "general"
+    learned_intent = False
+    if body.expected_intent:
+        from core.intent_recognizer import IntentCategory
+
+        try:
+            _orchestrator.learn_intent(body.message, IntentCategory(body.expected_intent))
+            learned_intent = True
+        except ValueError:
+            raise HTTPException(400, f"未知的 expected_intent: {body.expected_intent}")
+
+    if body.helpful:
+        return {
+            "accepted": True,
+            "helpful": True,
+            "learned_intent": learned_intent,
+            "bad_case_id": None,
+        }
+
+    store = _bad_case_store or getattr(_orchestrator, "_bad_case_store", None)
+    if store is None:
+        raise HTTPException(503, "BadCaseStore 未初始化")
+
+    rec = await store.record_case_async(
+        priority="P0",
+        trigger_source="user_feedback",
+        failure_reason=body.failure_reason or "user_reported_off_topic",
+        user_id=body.user_id,
+        conv_id=body.conv_id,
+        request_id=body.request_id,
+        message=body.message,
+        intent=trace.get("intent") if trace else None,
+        primary_agent=primary_agent,
+        supporting_agents=list(trace.get("supporting_agents", [])) if trace else [],
+        first_draft_response=body.assistant_reply,
+        fix_instruction=body.comment,
+        lesson=body.lesson or "",
+        graph_trace=list(trace.get("graph_trace", [])) if trace else [],
+        tools_used=list(trace.get("tools_used", [])) if trace else [],
+        expected_intent=body.expected_intent,
+    )
+    return {
+        "accepted": True,
+        "helpful": False,
+        "bad_case_id": rec.case_id,
+        "priority": rec.priority,
+        "frequency": rec.frequency,
+        "learned_intent": learned_intent,
+    }
+
+
+@app.get("/bad-cases", tags=["Reflexion & BadCase"])
+async def list_bad_cases(
+    priority: Optional[str] = None,
+    status: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+    limit: int = 50,
+):
+    """查询收集到的 Bad Case 草稿/回归池与按原因聚合统计。"""
+    store = _bad_case_store or (getattr(_orchestrator, "_bad_case_store", None) if _orchestrator else None)
+    if store is None:
+        raise HTTPException(503, "BadCaseStore 未初始化")
+    return {
+        "stats": store.stats(),
+        "items": store.list_cases(
+            priority=priority,
+            status=status,
+            failure_reason=failure_reason,
+            limit=limit,
+        ),
+    }
+
+
+@app.post("/bad-cases/{case_id}/verify", tags=["Reflexion & BadCase"])
+async def verify_bad_case(case_id: str, body: BadCaseVerifyRequest):
+    """
+    教研/开发审核单条 Bad Case：
+      - 更新审核状态（verified / fixed / dismissed）与期望意图；
+      - 可选将审核通过的 lesson 晋升写入 ReflectionMemory（verified=True），供未来对话召回避坑。
+    """
+    store = _bad_case_store or (getattr(_orchestrator, "_bad_case_store", None) if _orchestrator else None)
+    if store is None:
+        raise HTTPException(503, "BadCaseStore 未初始化")
+
+    rec = store.verify_case(
+        case_id,
+        status=body.status,
+        expected_intent=body.expected_intent,
+        lesson=body.lesson,
+        reviewer_note=body.reviewer_note,
+    )
+    if rec is None:
+        raise HTTPException(404, f"Bad Case 不存在: {case_id}")
+
+    learned_intent = False
+    if body.expected_intent and _orchestrator is not None:
+        from core.intent_recognizer import IntentCategory
+
+        try:
+            _orchestrator.learn_intent(rec.message, IntentCategory(body.expected_intent))
+            learned_intent = True
+        except ValueError:
+            raise HTTPException(400, f"未知的 expected_intent: {body.expected_intent}")
+
+    promoted_lesson_id = None
+    reflection_mem = _reflection_memory or (
+        getattr(_orchestrator, "_reflection_memory", None) if _orchestrator else None
+    )
+    if (
+        body.promote_lesson
+        and body.status in ("verified", "fixed")
+        and reflection_mem is not None
+        and rec.lesson
+    ):
+        saved = await reflection_mem.save_lesson_async(
+            agent_type=rec.primary_agent or "general",
+            subject=body.subject or "通用",
+            query_pattern=rec.message,
+            failure_reason=rec.failure_reason,
+            lesson=rec.lesson,
+            verified=True,
+        )
+        if saved is not None:
+            promoted_lesson_id = saved.lesson_id
+
+    return {
+        "case_id": rec.case_id,
+        "status": rec.status,
+        "learned_intent": learned_intent,
+        "promoted_lesson_id": promoted_lesson_id,
+        "lesson": rec.lesson,
+    }
+
+
+@app.get("/reflections", tags=["Reflexion & BadCase"])
+async def list_reflections(agent_type: Optional[str] = None, limit: int = 50):
+    """查询跨会话 Reflexion 反思经验库（Milvus / 内存降级）中的已验证避坑教训。"""
+    reflection_mem = _reflection_memory or (
+        getattr(_orchestrator, "_reflection_memory", None) if _orchestrator else None
+    )
+    if reflection_mem is None:
+        raise HTTPException(503, "ReflectionMemory 未初始化")
+    return {
+        "backend": reflection_mem.backend_info(),
+        "items": reflection_mem.list_lessons(agent_type=agent_type, limit=limit),
     }
 
 
@@ -351,6 +546,10 @@ def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
         interrupted=result.interrupted,
         interrupt_payload=result.interrupt_payload,
         thread_id=result.thread_id,
+        reflexion_retried=result.reflexion_retried,
+        recalled_lessons=result.recalled_lessons,
+        reflection_lesson=result.reflection_lesson,
+        quality_passed=result.quality_passed,
     )
 
 

@@ -1,18 +1,21 @@
 """
-知路教育辅导平台 —— LangGraph StateGraph 拓扑构建器
+知路教育辅导平台 —— LangGraph StateGraph 拓扑构建器（含 Reflexion 有环反思闭环）
 
 主图拓扑：
   START
     → memory_read（读三层学情记忆）
-    → intent（三路融合意图识别 + 教育实体提取）
+    → intent（三路融合意图识别 + CORRECTION 纠偏意图）
     ├── [needs_clarification] → clarification → memory_write → END
+    ├── [intent == correction]
+    │     → correction_diagnose（记录 P0 Bad Case + 区分歧义澄清/可行动纠偏）
+    │     ├── [ambiguous] → clarification → memory_write → END
+    │     └── [actionable] → rag（放宽检索）
     └── [normal]
           → rag（意图门控分层 RAG：Milvus 2.5 混合检索 + LLM 重排 + 熔断）
           → router（三层路由 + Monitor 性能降权 + 复合协作检测）
-          ├── [escalation & require_human_approval]
-          │     → human_approval (LangGraph interrupt)
-          │     → 选定专职 Agent 节点 (escalation 或重定向 Agent)
-          └── [Send 动态扇出：单 Agent 或多 Agent 并行协作]
+          ├── [escalation & require_human_approval] → human_approval (LangGraph interrupt) → reflection_recall
+          └── [normal] → reflection_recall（从 Milvus 反思库召回历史避坑经验 + 注入负约束）
+          → [Send 动态扇出：单 Agent 或多 Agent 并行协作]
                 ├── agent_general          (含 ToolNode 子图)
                 ├── agent_knowledge_qa     (含 ToolNode 子图)
                 ├── agent_homework_tutor   (含 ToolNode 子图)
@@ -21,12 +24,18 @@
                 ├── agent_course_recommend (含 ToolNode 子图)
                 └── agent_escalation       (非 LLM 确定性交接)
           → composer（多 Agent 融合汇总 / 单 Agent 透传）
-          → memory_write（写回工作/情景记忆 + 异步学情画像更新）
-          → END
+          → quality_gate（两级漏斗偏差检查：硬指标 + 按需轻量 LLM 二元 Checklist）
+          ├── [failed & retry_count < max_retries]
+          │     → reflect（生成修改指令与泛化教训，清空 agent_responses）
+          │     ├── [rag_miss] → rag（放宽跨层重检）
+          │     └── [other]    → router（带负约束重试）
+          └── [passed or exhausted]
+                → memory_write（写回记忆 + 已验证教训入 ReflectionMemory + P0/P1 Bad Case 落盘）
+                → END
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, List, Optional
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -35,11 +44,15 @@ from langgraph.types import Send
 from agents.graph.nodes import (
     make_clarification_node,
     make_composer_node,
+    make_correction_diagnose_node,
     make_human_approval_node,
     make_intent_node,
     make_memory_read_node,
     make_memory_write_node,
+    make_quality_gate_node,
     make_rag_node,
+    make_reflect_node,
+    make_reflection_recall_node,
     make_router_node,
     make_specialist_agent_node,
 )
@@ -62,7 +75,7 @@ def _build_dispatch_payload(
         "request_id": state.get("request_id", ""),
         "user_id": state.get("user_id", "student_01"),
         "conv_id": state.get("conv_id", ""),
-        "message": state.get("message", ""),
+        "message": state.get("effective_message") or state.get("message", ""),
         "full_context": state.get("full_context") or state.get("context") or "",
         "context": state.get("context") or "",
         "history": list(state.get("history") or []),
@@ -85,27 +98,39 @@ def build_zhilu_graph(
     request_cls: type,
     get_memory_manager: Callable[[], Optional[Any]],
     get_rag_tool_manager: Callable[[], Optional[Any]],
+    get_reflection_memory: Optional[Callable[[], Optional[Any]]] = None,
+    get_bad_case_store: Optional[Callable[[], Optional[Any]]] = None,
     checkpointer: Optional[Any] = None,
 ) -> Any:
-    """构建并编译知路多 Agent LangGraph 编排状态图。"""
+    """构建并编译知路多 Agent + Reflexion LangGraph 编排状态图。"""
     all_agent_types = list(agent_type_enum)
     valid_agent_values = {a.value for a in all_agent_types}
     agent_node_names = [agent_node_name(a.value) for a in all_agent_types]
 
+    _get_reflection_mem = get_reflection_memory or (lambda: None)
+    _get_bad_case_store = get_bad_case_store or (lambda: None)
+
     builder = StateGraph(ZhiLuGraphState)
 
-    # 1. 核心管线节点
+    # 1. 核心管线与 Reflexion 闭环节点
     builder.add_node("memory_read", make_memory_read_node(get_memory_manager))
     builder.add_node("intent", make_intent_node(orchestrator, request_cls))
+    builder.add_node("correction_diagnose", make_correction_diagnose_node(_get_bad_case_store))
     builder.add_node("clarification", make_clarification_node())
     builder.add_node("rag", make_rag_node(get_rag_tool_manager))
     builder.add_node("router", make_router_node(orchestrator, request_cls))
     builder.add_node("human_approval", make_human_approval_node(valid_agent_values))
+    builder.add_node("reflection_recall", make_reflection_recall_node(_get_reflection_mem))
     builder.add_node(
         "composer",
         make_composer_node(orchestrator, agent_type_enum, agent_response_cls, request_cls),
     )
-    builder.add_node("memory_write", make_memory_write_node(get_memory_manager))
+    builder.add_node("quality_gate", make_quality_gate_node(orchestrator))
+    builder.add_node("reflect", make_reflect_node(orchestrator))
+    builder.add_node(
+        "memory_write",
+        make_memory_write_node(get_memory_manager, _get_reflection_mem, _get_bad_case_store),
+    )
 
     # 2. 7 大教育专职 Agent 独立节点
     for agent_type in all_agent_types:
@@ -116,11 +141,13 @@ def build_zhilu_graph(
         )
         builder.add_edge(node_name, "composer")
 
-    # 3. 主链路边
+    # 3. 入口与意图分支
     builder.add_edge(START, "memory_read")
     builder.add_edge("memory_read", "intent")
 
     def route_after_intent(state: ZhiLuGraphState) -> str:
+        if state.get("intent") == "correction":
+            return "correction_diagnose"
         if state.get("needs_clarification"):
             return "clarification"
         return "rag"
@@ -129,20 +156,51 @@ def build_zhilu_graph(
         "intent",
         route_after_intent,
         {
+            "correction_diagnose": "correction_diagnose",
             "clarification": "clarification",
             "rag": "rag",
         },
     )
+
+    def route_after_correction(state: ZhiLuGraphState) -> str:
+        if state.get("needs_clarification"):
+            return "clarification"
+        return "rag"
+
+    builder.add_conditional_edges(
+        "correction_diagnose",
+        route_after_correction,
+        {
+            "clarification": "clarification",
+            "rag": "rag",
+        },
+    )
+
     builder.add_edge("clarification", "memory_write")
     builder.add_edge("rag", "router")
 
-    # 4. 路由扇出：支持人工审批中断或 Send() 动态并行派发给任意专职 Agent 组合
-    def route_after_router(state: ZhiLuGraphState) -> Union[str, List[Send]]:
+    # 4. 路由 → 人工审批（可选 interrupt）或经验召回 → Send() 并行扇出
+    def route_after_router(state: ZhiLuGraphState) -> str:
         primary = state.get("primary_agent") or "general"
-        supporting = list(state.get("supporting_agents") or [])
-
         if primary == "escalation" and state.get("require_human_approval"):
             return "human_approval"
+        return "reflection_recall"
+
+    builder.add_conditional_edges(
+        "router",
+        route_after_router,
+        {
+            "human_approval": "human_approval",
+            "reflection_recall": "reflection_recall",
+        },
+    )
+    builder.add_edge("human_approval", "reflection_recall")
+
+    def dispatch_agents_after_recall(state: ZhiLuGraphState) -> List[Send]:
+        primary = state.get("primary_agent") or "general"
+        if primary not in valid_agent_values:
+            primary = "general"
+        supporting = list(state.get("supporting_agents") or [])
 
         targets: List[tuple[str, bool]] = [(primary, True)]
         for sup in supporting:
@@ -151,31 +209,53 @@ def build_zhilu_graph(
 
         return [
             Send(
-                agent_node_name(target if target in valid_agent_values else "general"),
+                agent_node_name(target),
                 _build_dispatch_payload(state, target, is_primary),
             )
             for target, is_primary in targets
         ]
 
     builder.add_conditional_edges(
-        "router",
-        route_after_router,
-        ["human_approval", *agent_node_names],
-    )
-
-    def route_after_human_approval(state: ZhiLuGraphState) -> List[Send]:
-        target = state.get("approval_redirect_agent") or "escalation"
-        if target not in valid_agent_values:
-            target = "general"
-        return [Send(agent_node_name(target), _build_dispatch_payload(state, target, True))]
-
-    builder.add_conditional_edges(
-        "human_approval",
-        route_after_human_approval,
+        "reflection_recall",
+        dispatch_agents_after_recall,
         agent_node_names,
     )
 
-    builder.add_edge("composer", "memory_write")
+    # 5. 生成后两级偏差检查与 Reflexion 反思回流环（严格限制 max_retries）
+    builder.add_edge("composer", "quality_gate")
+
+    def route_after_quality_gate(state: ZhiLuGraphState) -> str:
+        if (
+            not state.get("quality_passed", True)
+            and int(state.get("retry_count", 0)) < int(state.get("max_retries", 1))
+        ):
+            return "reflect"
+        return "memory_write"
+
+    builder.add_conditional_edges(
+        "quality_gate",
+        route_after_quality_gate,
+        {
+            "reflect": "reflect",
+            "memory_write": "memory_write",
+        },
+    )
+
+    def route_after_reflect(state: ZhiLuGraphState) -> str:
+        target = state.get("quality_retry_target") or "router"
+        if target == "rag":
+            return "rag"
+        return "router"
+
+    builder.add_conditional_edges(
+        "reflect",
+        route_after_reflect,
+        {
+            "rag": "rag",
+            "router": "router",
+        },
+    )
+
     builder.add_edge("memory_write", END)
 
     compiled_checkpointer = checkpointer if checkpointer is not None else MemorySaver()
