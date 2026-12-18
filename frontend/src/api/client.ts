@@ -1,6 +1,7 @@
 import type {
   ChatRequest,
   ChatResponse,
+  EvalRunPayload,
   EvalRunResponse,
   HealthResponse,
   KnowledgeAddDoc,
@@ -13,11 +14,16 @@ import type {
   ToolTraceResponse,
 } from "../types/echomind";
 
-const STORAGE_KEY = "echomind_api_base";
+const STORAGE_KEY = "zhilu_api_base";
+const LEGACY_STORAGE_KEY = "echomind_api_base";
 
 export function getSavedApiBase(): string {
   try {
-    return localStorage.getItem(STORAGE_KEY) || "/api";
+    return (
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem(LEGACY_STORAGE_KEY) ||
+      "/api"
+    );
   } catch {
     return "/api";
   }
@@ -97,12 +103,27 @@ export const echoMindApi = {
       `/trace/tools?limit=${encodeURIComponent(String(limit))}`
     ),
 
-  searchKnowledge: (baseUrl: string, query: string, topK = 5) =>
-    requestJson<SearchResponse>(
-      baseUrl,
-      `/search?query=${encodeURIComponent(query)}&top_k=${encodeURIComponent(String(topK))}`,
-      { method: "POST" }
-    ),
+  searchKnowledge: (
+    baseUrl: string,
+    query: string,
+    topK = 5,
+    layer?: string,
+    subject?: string
+  ) => {
+    const params = new URLSearchParams({
+      query,
+      top_k: String(topK),
+    });
+    if (layer && layer !== "all") {
+      params.set("layer", layer);
+    }
+    if (subject && subject.trim() && subject !== "全部") {
+      params.set("subject", subject.trim());
+    }
+    return requestJson<SearchResponse>(baseUrl, `/search?${params.toString()}`, {
+      method: "POST",
+    });
+  },
 
   getKnowledgeStats: (baseUrl: string) =>
     requestJson<KnowledgeStatsResponse>(baseUrl, "/knowledge/stats"),
@@ -114,22 +135,29 @@ export const echoMindApi = {
       body: JSON.stringify({ documents }),
     }),
 
-  uploadKnowledge: (baseUrl: string, file: File) => {
+  uploadKnowledge: (
+    baseUrl: string,
+    file: File,
+    layer = "textbook",
+    subject = "通用"
+  ) => {
     const formData = new FormData();
     formData.append("file", file);
-    return requestJson<KnowledgeMutationResponse>(baseUrl, "/knowledge/upload", {
-      method: "POST",
-      body: formData,
+    const params = new URLSearchParams({
+      layer,
+      subject: subject.trim() || "通用",
     });
+    return requestJson<KnowledgeMutationResponse>(
+      baseUrl,
+      `/knowledge/upload?${params.toString()}`,
+      {
+        method: "POST",
+        body: formData,
+      }
+    );
   },
 
-  runEval: (
-    baseUrl: string,
-    payload?: {
-      intent_cases?: Array<{ message: string; expected_intent: string }>;
-      dialog_cases?: Array<{ question?: string; turns?: string[] }>;
-    }
-  ) =>
+  runEval: (baseUrl: string, payload?: EvalRunPayload) =>
     requestJson<EvalRunResponse>(baseUrl, "/eval/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

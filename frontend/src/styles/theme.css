@@ -312,6 +312,11 @@ body,
   box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14);
 }
 
+select.input-glass option {
+  background: #0a1026;
+  color: var(--text-primary);
+}
+
 /* Badges */
 .badge {
   display: inline-flex;

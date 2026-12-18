@@ -1,7 +1,7 @@
 {
-  "name": "echomind-frontend",
+  "name": "zhilu-teech-agent-frontend",
   "private": true,
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5173 --host 0.0.0.0",

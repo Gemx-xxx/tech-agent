@@ -8,6 +8,12 @@ export type AgentKey =
   | "escalation"
   | string;
 
+export type KnowledgeLayerKey =
+  | "textbook"
+  | "homework_bank"
+  | "exam_guide"
+  | "course_catalog";
+
 export interface AgentStat {
   total: number;
   success_rate: number;
@@ -23,6 +29,7 @@ export interface AgentStat {
 
 export interface HealthResponse {
   status: string;
+  platform?: string;
   agents: Record<string, AgentStat>;
 }
 
@@ -48,6 +55,7 @@ export interface ChatResponse {
   escalated: boolean;
   latency_ms: number;
   knowledge_used: boolean;
+  knowledge_layer?: string | null;
   entities: Record<string, string[]>;
   intent_confidence: number;
   intent_source_scores: Record<string, number>;
@@ -141,7 +149,13 @@ export interface MonitorResponse {
 export interface SearchHit {
   title?: string;
   content?: string;
+  layer?: string;
+  subject?: string;
   score?: number;
+  rrf_score?: number;
+  recall_paths?: string[];
+  chunk_index?: number;
+  total_chunks?: number;
   fallback?: boolean;
   error?: string;
   metadata?: Record<string, unknown>;
@@ -150,23 +164,54 @@ export interface SearchHit {
 
 export interface SearchResponse {
   query: string;
+  layer?: string;
+  subject?: string | null;
+  rewritten_queries?: string[];
   results: SearchHit[];
   reranked: boolean;
 }
 
+export interface EmbeddingInfo {
+  provider: string;
+  model: string;
+  dim: number;
+  base_url?: string | null;
+  remote_enabled: boolean;
+  cache_size: number;
+  cache_hits: number;
+  remote_calls: number;
+  fallback_calls: number;
+}
+
+export interface KnowledgeBackendInfo {
+  backend: "milvus" | "memory_fallback" | string;
+  milvus_uri?: string | null;
+  collection: string;
+  hybrid_search: boolean;
+  partition_key: string;
+  dense_index: string;
+  sparse_index: string;
+  embedding?: EmbeddingInfo;
+}
+
 export interface KnowledgeStatsResponse {
   total_chunks: number;
+  layers?: Record<string, number>;
+  backend?: KnowledgeBackendInfo;
 }
 
 export interface KnowledgeAddDoc {
   title: string;
   content: string;
+  layer?: KnowledgeLayerKey | string;
+  subject?: string;
 }
 
 export interface KnowledgeMutationResponse {
   message: string;
   added_chunks: number;
   total_chunks: number;
+  layers?: Record<string, number>;
 }
 
 export interface EvalCaseResult {
@@ -177,7 +222,14 @@ export interface EvalCaseResult {
   metadata: Record<string, unknown>;
 }
 
+export interface EvalRunPayload {
+  intent_cases?: Array<{ message: string; expected_intent: string }>;
+  dialog_cases?: Array<{ question?: string; turns?: string[] }>;
+  sample_size?: number;
+}
+
 export interface EvalRunResponse {
+  dataset_size?: number;
   pass_rate: number;
   total: number;
   passed: number;
