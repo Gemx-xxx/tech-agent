@@ -279,10 +279,12 @@ class ChatResponse(BaseModel):
     interrupted:          bool = False
     interrupt_payload:    Optional[Dict[str, Any]] = None
     thread_id:            str = ""
-    reflexion_retried:    bool = False
-    recalled_lessons:     List[str] = Field(default_factory=list)
-    reflection_lesson:    str = ""
-    quality_passed:       bool = True
+    reflexion_retried:       bool = False
+    recalled_lessons:        List[str] = Field(default_factory=list)
+    reflection_lesson:       str = ""
+    quality_passed:          bool = True
+    security_blocked:        bool = False
+    security_block_category: str = ""
 
 
 class FeedbackRequest(BaseModel):
@@ -550,6 +552,8 @@ def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
         recalled_lessons=result.recalled_lessons,
         reflection_lesson=result.reflection_lesson,
         quality_passed=result.quality_passed,
+        security_blocked=result.security_blocked,
+        security_block_category=result.security_block_category,
     )
 
 

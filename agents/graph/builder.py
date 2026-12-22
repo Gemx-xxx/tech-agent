@@ -3,7 +3,10 @@
 
 主图拓扑：
   START
-    → memory_read（读三层学情记忆）
+    → input_guard（前置安全守卫：拦截 Prompt Injection / System Prompt 窃取 / 考场作弊）
+    ├── [security_blocked] → END（短路拒答，跳过 Agent / 工具 / 记忆写入防污染）
+    └── [safe]
+          → memory_read（读三层学情记忆）
     → intent（三路融合意图识别 + CORRECTION 纠偏意图）
     ├── [needs_clarification] → clarification → memory_write → END
     ├── [intent == correction]
@@ -46,6 +49,7 @@ from agents.graph.nodes import (
     make_composer_node,
     make_correction_diagnose_node,
     make_human_approval_node,
+    make_input_guard_node,
     make_intent_node,
     make_memory_read_node,
     make_memory_write_node,
@@ -113,6 +117,7 @@ def build_zhilu_graph(
     builder = StateGraph(ZhiLuGraphState)
 
     # 1. 核心管线与 Reflexion 闭环节点
+    builder.add_node("input_guard", make_input_guard_node(orchestrator))
     builder.add_node("memory_read", make_memory_read_node(get_memory_manager))
     builder.add_node("intent", make_intent_node(orchestrator, request_cls))
     builder.add_node("correction_diagnose", make_correction_diagnose_node(_get_bad_case_store))
@@ -141,8 +146,22 @@ def build_zhilu_graph(
         )
         builder.add_edge(node_name, "composer")
 
-    # 3. 入口与意图分支
-    builder.add_edge(START, "memory_read")
+    # 3. 入口安全守卫与意图分支
+    builder.add_edge(START, "input_guard")
+
+    def route_after_input_guard(state: ZhiLuGraphState) -> str:
+        if state.get("security_blocked"):
+            return "blocked_end"
+        return "memory_read"
+
+    builder.add_conditional_edges(
+        "input_guard",
+        route_after_input_guard,
+        {
+            "blocked_end": END,
+            "memory_read": "memory_read",
+        },
+    )
     builder.add_edge("memory_read", "intent")
 
     def route_after_intent(state: ZhiLuGraphState) -> str:

@@ -113,6 +113,12 @@ class ZhiLuGraphState(TypedDict, total=False):
     tool_traces: List[Dict[str, Any]]
     graph_trace: Annotated[List[str], _append_or_reset]
 
+    # ── 前置安全守卫（Input Guardrail）────────────────────────────────────────
+    enable_input_guard: bool
+    security_blocked: bool
+    security_block_category: str
+    security_block_reason: str
+
     # ── 节点执行开关（兼容仅运行编排层与完整链路两种入口）─────────────────────
     skip_memory_read: bool
     skip_memory_write: bool

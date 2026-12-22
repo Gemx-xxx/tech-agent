@@ -19,7 +19,10 @@
    - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
 4. **LangGraph 多 Agent 状态图编排、7 大专职 Agent 并行协同 & Reflexion 反思闭环** (`agents/agent_orchestrator.py`, `agents/graph/`, `agents/tools.py`, `core/langchain_llm.py`, `memory/reflection_memory.py`)
-   - **局部替换、复用核心 Service**：编排层升级为 LangGraph 有环 `StateGraph`（`memory_read → intent → (correction_diagnose | clarification | rag → router → [human_approval(interrupt)] → reflection_recall → 7 大专职 Agent Send 并行扇出 → composer → quality_gate → [reflect 回流重试] → memory_write)`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+   - **局部替换、复用核心 Service**：编排层升级为 LangGraph 有环 `StateGraph`（`input_guard → memory_read → intent → (correction_diagnose | clarification | rag → router → [human_approval(interrupt)] → reflection_recall → 7 大专职 Agent Send 并行扇出 → composer → quality_gate → [reflect 回流重试] → memory_write)`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+   - **入口安全守卫与防注入隔离（`core/input_guard.py`）**：
+     - 入口 `input_guard` 两级防线（0ms 确定性规则 + 可选灰色边界轻量 LLM 二分类）拦截 Prompt Injection / 越狱指令 / System Prompt 窃取 / 考场实时作弊；命中后直接短路至 `END`，跳过 Agent、工具与 `memory_write` 防止记忆污染；
+     - 在 Agent 子图内使用 `<untrusted_reference_data>` 标签隔离 RAG 与历史记忆，防御间接提示词注入。
    - **Reflexion 反思与 Bad Case 闭环**：
      - 新增 `CORRECTION` 纠偏意图（`correction_diagnose` 节点自动记录 P0 Bad Case，区分歧义澄清与可行动重路由）；
      - `quality_gate` 两级漏斗偏差检查（第一级 0 Token 硬指标拦截合规/RAG低分/截断，第二级对灰色区间按需触发轻量二元 Checklist LLM 裁判）；
@@ -50,6 +53,7 @@ agents/agent_orchestrator.py    7 大教育专职 Agent、三层路由与 LangGr
 agents/graph/                   LangGraph 状态定义、ToolNode 子图、核心节点与 StateGraph 拓扑构建器
 agents/tools.py                 14 个教育领域专职工具 + 共享分层 RAG 工具
 core/embedding.py               统一中文 Embedding 向量化服务（OpenAI 兼容 API + 离线归一化兜底）
+core/input_guard.py             前置输入安全守卫（防 Prompt Injection/越狱/套提示词/考场作弊 + 间接注入隔离）
 core/intent_recognizer.py       三路融合意图识别 + 教育结构化实体提取
 core/langchain_llm.py           LangChain ChatAnthropic / ChatOpenAI 协议适配工厂（适配 DeepSeek 双协议）
 core/skill_loader.py            动态 Skills 插件热加载引擎
