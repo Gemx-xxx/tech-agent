@@ -55,6 +55,7 @@ from core.input_guard import InputGuard
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
 from core.langchain_llm import build_chat_model, extract_langchain_text, resolve_llm_config
 from core.llm_utils import extract_text_content
+from core.task_decomposer import TaskDecomposer
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,8 @@ class OrchestratorResult:
     # 前置安全守卫拦截元信息
     security_blocked:        bool = False
     security_block_category: str = ""
+    # 复合任务拆解元信息
+    decomposed_subtasks:     List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -720,6 +723,8 @@ class AgentOrchestrator:
         enable_input_guard: Optional[bool] = None,
         enable_llm_input_guard: Optional[bool] = None,
         guard_chat_model: Optional[Any] = None,
+        enable_task_decompose: Optional[bool] = None,
+        decomposer_chat_model: Optional[Any] = None,
     ):
         self._api_key = api_key
         self._base_url = base_url
@@ -777,6 +782,24 @@ class AgentOrchestrator:
             llm_guard_enabled=llm_input_guard_enabled,
         )
         self._guard_chat_model = guard_chat_model if guard_chat_model is not None else self._critic_chat_model
+
+        task_decompose_enabled = (
+            _env_bool("TASK_DECOMPOSE_ENABLED", True)
+            if enable_task_decompose is None
+            else bool(enable_task_decompose)
+        )
+        self._task_decomposer = TaskDecomposer(enabled=task_decompose_enabled)
+        if decomposer_chat_model is not None:
+            self._decomposer_chat_model = decomposer_chat_model
+        elif task_decompose_enabled and use_langchain_model:
+            dec_model_name = os.getenv("TASK_DECOMPOSE_MODEL", "").strip() or model
+            self._decomposer_chat_model = self._build_optional_chat_model(
+                model=dec_model_name,
+                temperature=0.0,
+                max_tokens=420,
+            )
+        else:
+            self._decomposer_chat_model = None
 
         composer_chat_model = self._build_optional_chat_model(
             model=model,
@@ -1024,6 +1047,11 @@ class AgentOrchestrator:
             "security_blocked": False,
             "security_block_category": "",
             "security_block_reason": "",
+            "enable_task_decompose": bool(self._task_decomposer.enabled),
+            "subtasks": [],
+            "task_decompose_mode": "",
+            "pending_wave_tasks": [],
+            "wave_round": 0,
         }
 
     @staticmethod
@@ -1106,6 +1134,7 @@ class AgentOrchestrator:
             quality_passed=bool(state.get("quality_passed", True)),
             security_blocked=bool(state.get("security_blocked", False)),
             security_block_category=str(state.get("security_block_category", "") or ""),
+            decomposed_subtasks=list(state.get("subtasks") or []),
         )
 
     async def run(
