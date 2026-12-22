@@ -51,6 +51,7 @@ from agents.tools import (
     knowledge_qa_tools,
     study_plan_tools,
 )
+from core.input_guard import InputGuard
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
 from core.langchain_llm import build_chat_model, extract_langchain_text, resolve_llm_config
 from core.llm_utils import extract_text_content
@@ -185,10 +186,13 @@ class OrchestratorResult:
     interrupt_payload:    Optional[Dict[str, Any]] = None
     thread_id:            str = ""
     # Reflexion 反思自检与经验召回元信息
-    reflexion_retried:    bool = False
-    recalled_lessons:     List[str] = field(default_factory=list)
-    reflection_lesson:    str = ""
-    quality_passed:       bool = True
+    reflexion_retried:       bool = False
+    recalled_lessons:        List[str] = field(default_factory=list)
+    reflection_lesson:       str = ""
+    quality_passed:          bool = True
+    # 前置安全守卫拦截元信息
+    security_blocked:        bool = False
+    security_block_category: str = ""
 
 
 @dataclass
@@ -713,6 +717,9 @@ class AgentOrchestrator:
         use_langchain_model: bool = True,
         critic_chat_model: Optional[Any] = None,
         enable_llm_critic: Optional[bool] = None,
+        enable_input_guard: Optional[bool] = None,
+        enable_llm_input_guard: Optional[bool] = None,
+        guard_chat_model: Optional[Any] = None,
     ):
         self._api_key = api_key
         self._base_url = base_url
@@ -754,6 +761,22 @@ class AgentOrchestrator:
             )
         else:
             self._critic_chat_model = None
+
+        input_guard_enabled = (
+            _env_bool("INPUT_GUARD_ENABLED", True)
+            if enable_input_guard is None
+            else bool(enable_input_guard)
+        )
+        llm_input_guard_enabled = (
+            _env_bool("INPUT_GUARD_LLM_ENABLED", False)
+            if enable_llm_input_guard is None
+            else bool(enable_llm_input_guard)
+        )
+        self._input_guard = InputGuard(
+            enabled=input_guard_enabled,
+            llm_guard_enabled=llm_input_guard_enabled,
+        )
+        self._guard_chat_model = guard_chat_model if guard_chat_model is not None else self._critic_chat_model
 
         composer_chat_model = self._build_optional_chat_model(
             model=model,
@@ -997,6 +1020,10 @@ class AgentOrchestrator:
             "skip_memory_read": not use_memory,
             "skip_memory_write": not use_memory,
             "skip_rag": not use_rag,
+            "enable_input_guard": bool(self._input_guard.enabled),
+            "security_blocked": False,
+            "security_block_category": "",
+            "security_block_reason": "",
         }
 
     @staticmethod
@@ -1077,6 +1104,8 @@ class AgentOrchestrator:
             recalled_lessons=list(state.get("recalled_lessons") or []),
             reflection_lesson=str(state.get("generalized_lesson", "") or ""),
             quality_passed=bool(state.get("quality_passed", True)),
+            security_blocked=bool(state.get("security_blocked", False)),
+            security_block_category=str(state.get("security_block_category", "") or ""),
         )
 
     async def run(

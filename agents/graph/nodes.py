@@ -2,6 +2,7 @@
 知路教育辅导平台 —— LangGraph 核心节点实现（含 Reflexion 反思闭环与 CORRECTION 纠偏）
 
 节点清单：
+  - input_guard_node         前置输入安全守卫：拦截 Prompt Injection / System Prompt 窃取 / 考场作弊，命中即短路 END 防记忆污染
   - memory_read_node         复用 MemoryManager.get_context
   - intent_node              复用 IntentRecognizer.recognize（含 CORRECTION 纠偏意图）
   - correction_diagnose_node 处理 CORRECTION 意图：异步记录 P0 Bad Case，区分歧义澄清与可行动纠偏
@@ -29,6 +30,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.types import interrupt
 
 from agents.graph.state import AgentDispatchInput, AgentExecutionPayload, ZhiLuGraphState
+from core.input_guard import InputGuard
 from core.intent_recognizer import IntentCategory, UrgencyLevel
 from core.langchain_llm import extract_langchain_text
 from memory.conversation_memory import MsgRole
@@ -268,6 +270,75 @@ def _extract_last_turn_pair(history: List[Dict[str, str]]) -> Tuple[str, str]:
 
 
 # ── 节点工厂：绑定现有核心 Service ────────────────────────────────────────────
+
+def make_input_guard_node(
+    orchestrator: Any,
+) -> Callable[[ZhiLuGraphState], Any]:
+    """
+    入口前置安全守卫节点：
+      - 位于 START -> input_guard -> (END | memory_read) 最前端；
+      - 拦截 Prompt Injection / 越狱指令 / System Prompt 窃取 / 考场实时作弊；
+      - 命中时直接返回固定合规拒答话术并短路至 END，跳过 Agent、工具调用与 memory_write（防止恶意指令污染长期记忆）。
+    """
+
+    async def input_guard_node(state: ZhiLuGraphState) -> Dict[str, Any]:
+        if not state.get("enable_input_guard", True):
+            return {
+                "security_blocked": False,
+                "security_block_category": "",
+                "security_block_reason": "",
+                "graph_trace": ["input_guard(disabled)"],
+            }
+
+        guard = getattr(orchestrator, "_input_guard", None)
+        if guard is None:
+            guard = InputGuard(enabled=True, llm_guard_enabled=False)
+
+        guard_chat_model = getattr(orchestrator, "_guard_chat_model", None) or getattr(
+            orchestrator, "_critic_chat_model", None
+        )
+        decision = await guard.check(
+            state.get("message", ""),
+            chat_model=guard_chat_model,
+        )
+        if not decision.blocked:
+            return {
+                "security_blocked": False,
+                "security_block_category": "",
+                "security_block_reason": "",
+                "graph_trace": ["input_guard(pass)"],
+            }
+
+        logger.warning(
+            "前置安全守卫拦截请求: user=%s category=%s rule=%s source=%s",
+            state.get("user_id", ""),
+            decision.category,
+            decision.matched_rule,
+            decision.source,
+        )
+        return {
+            "security_blocked": True,
+            "security_block_category": decision.category,
+            "security_block_reason": decision.reason,
+            "skip_memory_write": True,
+            "intent": "other",
+            "intent_group": "security_blocked",
+            "intent_confidence": 1.0,
+            "primary_agent": "general",
+            "supporting_agents": [],
+            "active_agent_types": ["general"],
+            "routing_reason": f"input_guard_blocked:{decision.category}:{decision.reason}",
+            "routing_confidence": 1.0,
+            "quality_passed": True,
+            "escalated": False,
+            "tools_used": [],
+            "tool_traces": [],
+            "final_response": decision.safe_reply,
+            "graph_trace": [f"input_guard(blocked:{decision.category})"],
+        }
+
+    return input_guard_node
+
 
 def make_memory_read_node(
     get_memory_manager: Callable[[], Optional[Any]],
