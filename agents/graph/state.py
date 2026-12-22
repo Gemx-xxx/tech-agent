@@ -26,6 +26,8 @@ def _append_or_reset(
 class AgentExecutionPayload(TypedDict, total=False):
     """单个专职 Agent 节点写入共享状态的标准化结果。"""
 
+    task_id: str
+    sub_query: str
     agent_type: str
     content: str
     success: bool
@@ -78,6 +80,13 @@ class ZhiLuGraphState(TypedDict, total=False):
     supporting_agents: List[str]
     routing_reason: str
     routing_confidence: float
+
+    # ── 复合任务拆解与 DAG 两波调度（Wave 1 并行 -> Wave 2 依赖接力）──────────
+    enable_task_decompose: bool
+    subtasks: List[Dict[str, Any]]
+    task_decompose_mode: str         # "single_bypass" | "llm_decomposed" | "fallback_broadcast"
+    pending_wave_tasks: List[Dict[str, Any]]
+    wave_round: int
 
     # ── 人工审批（LangGraph interrupt）────────────────────────────────────────
     require_human_approval: bool
@@ -132,6 +141,11 @@ class AgentDispatchInput(TypedDict, total=False):
     user_id: str
     conv_id: str
     message: str
+    task_id: str
+    sub_query: str
+    upstream_context: str
+    include_raw_material: bool
+    raw_material: str
     full_context: str
     context: str
     history: List[Dict[str, str]]

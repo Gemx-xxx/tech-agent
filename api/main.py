@@ -285,6 +285,7 @@ class ChatResponse(BaseModel):
     quality_passed:          bool = True
     security_blocked:        bool = False
     security_block_category: str = ""
+    decomposed_subtasks:     List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class FeedbackRequest(BaseModel):
@@ -554,6 +555,7 @@ def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
         quality_passed=result.quality_passed,
         security_blocked=result.security_blocked,
         security_block_category=result.security_block_category,
+        decomposed_subtasks=result.decomposed_subtasks,
     )
 
 

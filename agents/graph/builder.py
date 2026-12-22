@@ -16,9 +16,10 @@
     └── [normal]
           → rag（意图门控分层 RAG：Milvus 2.5 混合检索 + LLM 重排 + 熔断）
           → router（三层路由 + Monitor 性能降权 + 复合协作检测）
-          ├── [escalation & require_human_approval] → human_approval (LangGraph interrupt) → reflection_recall
-          └── [normal] → reflection_recall（从 Milvus 反思库召回历史避坑经验 + 注入负约束）
-          → [Send 动态扇出：单 Agent 或多 Agent 并行协作]
+          ├── [escalation & require_human_approval] → human_approval (LangGraph interrupt) → task_decompose
+          └── [normal] → task_decompose（按需复合任务拆解：单任务跳过，多 Agent 拆 sub_query + depends_on）
+          → reflection_recall（从 Milvus 反思库召回历史避坑经验 + 注入负约束）
+          → [Wave 1 Send 动态扇出：无依赖子任务并发执行]
                 ├── agent_general          (含 ToolNode 子图)
                 ├── agent_knowledge_qa     (含 ToolNode 子图)
                 ├── agent_homework_tutor   (含 ToolNode 子图)
@@ -26,7 +27,9 @@
                 ├── agent_exam_consult     (含 ToolNode 子图)
                 ├── agent_course_recommend (含 ToolNode 子图)
                 └── agent_escalation       (非 LLM 确定性交接)
-          → composer（多 Agent 融合汇总 / 单 Agent 透传）
+          → wave_gate（DAG 两波依赖汇合门控）
+          ├── [存在 Wave 2 依赖子任务] → [Wave 2 Send 注入前置专家结论接力执行] → wave_gate
+          └── [全部子任务完成] → composer（保留 Wave 1+2 全部成果融合汇总 / 单 Agent 透传）
           → quality_gate（两级漏斗偏差检查：硬指标 + 按需轻量 LLM 二元 Checklist）
           ├── [failed & retry_count < max_retries]
           │     → reflect（生成修改指令与泛化教训，清空 agent_responses）
@@ -59,6 +62,8 @@ from agents.graph.nodes import (
     make_reflection_recall_node,
     make_router_node,
     make_specialist_agent_node,
+    make_task_decompose_node,
+    make_wave_gate_node,
 )
 from agents.graph.state import AgentDispatchInput, ZhiLuGraphState
 
@@ -74,12 +79,23 @@ def _build_dispatch_payload(
     state: ZhiLuGraphState,
     target_agent: str,
     is_primary: bool,
+    *,
+    task_id: str = "",
+    sub_query: str = "",
+    upstream_context: str = "",
+    include_raw_material: bool = False,
 ) -> AgentDispatchInput:
+    effective_msg = state.get("effective_message") or state.get("message", "")
     return {
         "request_id": state.get("request_id", ""),
         "user_id": state.get("user_id", "student_01"),
         "conv_id": state.get("conv_id", ""),
-        "message": state.get("effective_message") or state.get("message", ""),
+        "message": sub_query or effective_msg,
+        "task_id": task_id or target_agent,
+        "sub_query": sub_query or effective_msg,
+        "upstream_context": upstream_context,
+        "include_raw_material": bool(include_raw_material),
+        "raw_material": effective_msg if include_raw_material else "",
         "full_context": state.get("full_context") or state.get("context") or "",
         "context": state.get("context") or "",
         "history": list(state.get("history") or []),
@@ -125,7 +141,9 @@ def build_zhilu_graph(
     builder.add_node("rag", make_rag_node(get_rag_tool_manager))
     builder.add_node("router", make_router_node(orchestrator, request_cls))
     builder.add_node("human_approval", make_human_approval_node(valid_agent_values))
+    builder.add_node("task_decompose", make_task_decompose_node(orchestrator))
     builder.add_node("reflection_recall", make_reflection_recall_node(_get_reflection_mem))
+    builder.add_node("wave_gate", make_wave_gate_node())
     builder.add_node(
         "composer",
         make_composer_node(orchestrator, agent_type_enum, agent_response_cls, request_cls),
@@ -137,14 +155,14 @@ def build_zhilu_graph(
         make_memory_write_node(get_memory_manager, _get_reflection_mem, _get_bad_case_store),
     )
 
-    # 2. 7 大教育专职 Agent 独立节点
+    # 2. 7 大教育专职 Agent 独立节点（统一汇聚至 wave_gate 判断是否需要 Wave 2 接力）
     for agent_type in all_agent_types:
         node_name = agent_node_name(agent_type.value)
         builder.add_node(
             node_name,
             make_specialist_agent_node(orchestrator, agent_type, request_cls),
         )
-        builder.add_edge(node_name, "composer")
+        builder.add_edge(node_name, "wave_gate")
 
     # 3. 入口安全守卫与意图分支
     builder.add_edge(START, "input_guard")
@@ -198,24 +216,47 @@ def build_zhilu_graph(
     builder.add_edge("clarification", "memory_write")
     builder.add_edge("rag", "router")
 
-    # 4. 路由 → 人工审批（可选 interrupt）或经验召回 → Send() 并行扇出
+    # 4. 路由 → 人工审批（可选 interrupt）→ 复合任务拆解 → 经验召回 → Wave 1 Send() 并行扇出
     def route_after_router(state: ZhiLuGraphState) -> str:
         primary = state.get("primary_agent") or "general"
         if primary == "escalation" and state.get("require_human_approval"):
             return "human_approval"
-        return "reflection_recall"
+        return "task_decompose"
 
     builder.add_conditional_edges(
         "router",
         route_after_router,
         {
             "human_approval": "human_approval",
-            "reflection_recall": "reflection_recall",
+            "task_decompose": "task_decompose",
         },
     )
-    builder.add_edge("human_approval", "reflection_recall")
+    builder.add_edge("human_approval", "task_decompose")
+    builder.add_edge("task_decompose", "reflection_recall")
 
     def dispatch_agents_after_recall(state: ZhiLuGraphState) -> List[Send]:
+        subtasks = list(state.get("subtasks") or [])
+        wave1_tasks = [
+            t for t in subtasks
+            if not (t.get("depends_on") or [])
+            and str(t.get("agent", "")) in valid_agent_values
+        ]
+        if wave1_tasks:
+            return [
+                Send(
+                    agent_node_name(str(t["agent"])),
+                    _build_dispatch_payload(
+                        state,
+                        str(t["agent"]),
+                        bool(t.get("is_primary", False)),
+                        task_id=str(t.get("task_id", "")),
+                        sub_query=str(t.get("sub_query", "")),
+                        include_raw_material=bool(t.get("include_raw_material", False)),
+                    ),
+                )
+                for t in wave1_tasks
+            ]
+
         primary = state.get("primary_agent") or "general"
         if primary not in valid_agent_values:
             primary = "general"
@@ -238,6 +279,36 @@ def build_zhilu_graph(
         "reflection_recall",
         dispatch_agents_after_recall,
         agent_node_names,
+    )
+
+    def route_after_wave_gate(state: ZhiLuGraphState) -> Any:
+        pending = [
+            t
+            for t in (state.get("pending_wave_tasks") or [])
+            if str(t.get("agent", "")) in valid_agent_values
+        ]
+        if pending:
+            return [
+                Send(
+                    agent_node_name(str(t["agent"])),
+                    _build_dispatch_payload(
+                        state,
+                        str(t["agent"]),
+                        bool(t.get("is_primary", False)),
+                        task_id=str(t.get("task_id", "")),
+                        sub_query=str(t.get("sub_query", "")),
+                        upstream_context=str(t.get("upstream_context", "")),
+                        include_raw_material=bool(t.get("include_raw_material", False)),
+                    ),
+                )
+                for t in pending
+            ]
+        return "composer"
+
+    builder.add_conditional_edges(
+        "wave_gate",
+        route_after_wave_gate,
+        agent_node_names + ["composer"],
     )
 
     # 5. 生成后两级偏差检查与 Reflexion 反思回流环（严格限制 max_retries）

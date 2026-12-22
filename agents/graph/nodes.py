@@ -10,9 +10,11 @@
   - rag_node                 意图门控分层 RAG（支持 Reflexion 重试时自动放宽 layer/subject 跨层兜底）
   - router_node              三层路由决策（支持排除错误 Agent 与纠偏主题融合）
   - human_approval_node      LangGraph interrupt() 人工审批节点
+  - task_decompose_node      按需复合任务拆解：单任务 0ms 跳过，多 Agent 复合诉求由轻量 LLM 拆成专属 sub_query + depends_on
   - reflection_recall_node   Reflexion 答前召回：从 Milvus 反思经验库检索高相似度历史教训并注入负约束
   - 7 大专职 Agent 节点      general / knowledge_qa / homework_tutor / study_plan /
                              exam_consult / course_recommend / escalation
+  - wave_gate_node           DAG 依赖波次汇合门控：Wave 1 并行完成后若存在依赖子任务则注入前置专家结论派发 Wave 2，否则进 composer
   - composer_node            复用 ResponseComposer 多 Agent 融合汇总
   - quality_gate_node        两级漏斗偏差检查：第一级硬性指标（0 Token）+ 第二级按需轻量 LLM 二元 Checklist
   - reflect_node             Reflexion 反思节点：生成当场修改指令 + 跨轮泛化教训并回流重试（限次 <= 1）
@@ -33,6 +35,7 @@ from agents.graph.state import AgentDispatchInput, AgentExecutionPayload, ZhiLuG
 from core.input_guard import InputGuard
 from core.intent_recognizer import IntentCategory, UrgencyLevel
 from core.langchain_llm import extract_langchain_text
+from core.task_decomposer import TaskDecomposer, build_fallback_subtasks, partition_wave_tasks
 from memory.conversation_memory import MsgRole
 
 logger = logging.getLogger(__name__)
@@ -720,6 +723,129 @@ def make_human_approval_node(valid_agent_values: set[str]) -> Callable[[ZhiLuGra
     return human_approval_node
 
 
+def make_task_decompose_node(
+    orchestrator: Any,
+) -> Callable[[ZhiLuGraphState], Any]:
+    """
+    按需复合任务拆解节点（位于 router / human_approval 之后、reflection_recall 之前）：
+      - 单 Agent 请求：0ms 直接跳过，包装单条 subtask 透传；
+      - 多 Agent 复合请求：调用轻量 LLM 拆解为各专职 Agent 专属 sub_query + depends_on 依赖图；
+      - 任何异常或未配置模型自动降级回原句并行广播，确保零报错。
+    """
+
+    async def task_decompose_node(state: ZhiLuGraphState) -> Dict[str, Any]:
+        primary = state.get("primary_agent") or "general"
+        supporting = list(state.get("supporting_agents") or [])
+        effective_msg = (state.get("effective_message") or state.get("message", "")).strip()
+
+        if not state.get("enable_task_decompose", True):
+            subtasks = build_fallback_subtasks(
+                message=effective_msg,
+                primary_agent=primary,
+                supporting_agents=supporting,
+            )
+            return {
+                "subtasks": subtasks,
+                "task_decompose_mode": "disabled",
+                "pending_wave_tasks": [],
+                "wave_round": 1,
+                "graph_trace": ["task_decompose(disabled)"],
+            }
+
+        decomposer = getattr(orchestrator, "_task_decomposer", None)
+        if decomposer is None:
+            decomposer = TaskDecomposer(enabled=True)
+
+        decomposer_model = getattr(orchestrator, "_decomposer_chat_model", None) or getattr(
+            orchestrator, "_critic_chat_model", None
+        )
+        subtasks, mode = await decomposer.decompose(
+            message=effective_msg,
+            primary_agent=primary,
+            supporting_agents=supporting,
+            history=list(state.get("history") or []),
+            entities=dict(state.get("entities") or {}),
+            chat_model=decomposer_model,
+        )
+        has_wave2 = any(bool(t.get("depends_on")) for t in subtasks)
+        trace_label = (
+            f"task_decompose({mode}:n={len(subtasks)}{':dag2' if has_wave2 else ''})"
+        )
+        return {
+            "subtasks": subtasks,
+            "task_decompose_mode": mode,
+            "pending_wave_tasks": [],
+            "wave_round": 1,
+            "graph_trace": [trace_label],
+        }
+
+    return task_decompose_node
+
+
+def make_wave_gate_node() -> Callable[[ZhiLuGraphState], Any]:
+    """
+    DAG 两波依赖汇合门控节点：
+      - Wave 1 全部并行 Agent 跑完后汇聚到此；
+      - 若 subtasks 中存在依赖 Wave 1 结论的未执行任务且 wave_round < 2：
+        保留全部 Wave 1 响应不清空，把对应前置专家输出拼成 upstream_context，触发 Wave 2 接力；
+      - 否则清空 pending_wave_tasks，放行进入 composer 融合所有成果。
+    """
+
+    async def wave_gate_node(state: ZhiLuGraphState) -> Dict[str, Any]:
+        subtasks = list(state.get("subtasks") or [])
+        wave_round = int(state.get("wave_round", 1))
+        responses = list(state.get("agent_responses") or [])
+
+        if not subtasks or wave_round >= 2:
+            return {
+                "pending_wave_tasks": [],
+                "graph_trace": ["wave_gate(done)"],
+            }
+
+        completed_ids = {
+            str(r.get("task_id") or r.get("agent_type") or "")
+            for r in responses
+            if r.get("task_id") or r.get("agent_type")
+        }
+        completed_outputs: Dict[str, Tuple[str, str]] = {}
+        for r in responses:
+            tid = str(r.get("task_id") or r.get("agent_type") or "")
+            if tid:
+                completed_outputs[tid] = (
+                    str(r.get("agent_type", "specialist")),
+                    str(r.get("content", "")).strip(),
+                )
+
+        ready_next, _ = partition_wave_tasks(subtasks, completed_ids)
+        if not ready_next:
+            return {
+                "pending_wave_tasks": [],
+                "graph_trace": ["wave_gate(done)"],
+            }
+
+        enriched_wave2: List[Dict[str, Any]] = []
+        for task in ready_next:
+            dep_blocks: List[str] = []
+            for dep_id in task.get("depends_on") or []:
+                dep_info = completed_outputs.get(str(dep_id))
+                if dep_info and dep_info[1]:
+                    dep_agent, dep_content = dep_info
+                    dep_blocks.append(
+                        f"[前置专家分析结论（{dep_agent} / {dep_id}）]\n{dep_content[:1200]}"
+                    )
+            enriched = dict(task)
+            enriched["upstream_context"] = "\n\n".join(dep_blocks)
+            enriched_wave2.append(enriched)
+
+        return {
+            "pending_wave_tasks": enriched_wave2,
+            "wave_round": wave_round + 1,
+            "graph_trace": [f"wave_gate(wave2:{len(enriched_wave2)})"],
+        }
+
+    return wave_gate_node
+
+
 def make_reflection_recall_node(
     get_reflection_memory: Callable[[], Optional[Any]],
 ) -> Callable[[ZhiLuGraphState], Any]:
@@ -789,10 +915,29 @@ def make_specialist_agent_node(
     agent_type: Any,
     request_cls: type,
 ) -> Callable[[AgentDispatchInput], Any]:
-    """为 7 大专职教育 Agent 各自生成独立命名节点（支持单节点执行与 Send 并行扇出）。"""
+    """为 7 大专职教育 Agent 各自生成独立命名节点（支持专属 sub_query、Wave 2 前置接力与 Send 并行扇出）。"""
 
     async def specialist_node(dispatch: AgentDispatchInput) -> Dict[str, Any]:
-        req = state_to_request(dispatch, request_cls)
+        dispatch_view: Dict[str, Any] = dict(dispatch)
+        sub_query = (dispatch.get("sub_query") or "").strip()
+        if sub_query:
+            dispatch_view["message"] = sub_query
+
+        extra_ctx_parts: List[str] = []
+        upstream_ctx = (dispatch.get("upstream_context") or "").strip()
+        if upstream_ctx:
+            extra_ctx_parts.append(upstream_ctx)
+        if dispatch.get("include_raw_material") and dispatch.get("raw_material"):
+            raw_mat = str(dispatch.get("raw_material", "")).strip()
+            if raw_mat and raw_mat not in sub_query:
+                extra_ctx_parts.append(f"[学生原始长材料（只读参考）]\n{raw_mat[:2000]}")
+        if extra_ctx_parts:
+            dispatch_view["full_context"] = _merge_context_parts(
+                dispatch.get("full_context") or dispatch.get("context"),
+                *extra_ctx_parts,
+            )
+
+        req = state_to_request(dispatch_view, request_cls)
         response = await orchestrator._execute(req, agent_type)
 
         content = response.content
@@ -800,7 +945,10 @@ def make_specialist_agent_node(
         if approval_note and agent_type.value == "escalation":
             content = f"{content}\n\n[教研/班主任审批备注]：{approval_note}"
 
+        task_id = str(dispatch.get("task_id") or response.agent_type.value)
         payload: AgentExecutionPayload = {
+            "task_id": task_id,
+            "sub_query": sub_query or req.message,
             "agent_type": response.agent_type.value,
             "content": content,
             "success": response.success,
@@ -1184,6 +1332,9 @@ def make_reflect_node(orchestrator: Any) -> Callable[[ZhiLuGraphState], Any]:
             "negative_constraints": neg_constraints,
             "rag_relaxed": bool(state.get("rag_relaxed")) or (retry_target == "rag"),
             "retry_count": next_retry,
+            "subtasks": [],
+            "pending_wave_tasks": [],
+            "wave_round": 0,
             "agent_responses": None,  # 清空上一轮并行响应，避免重试结果与旧草稿混在一起
             "graph_trace": [f"reflect(retry={next_retry}->{retry_target})"],
         }

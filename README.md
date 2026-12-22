@@ -19,7 +19,8 @@
    - **高可用治理**：三态熔断器（`CLOSED / OPEN / HALF_OPEN`）、超时控制（`timeout_s`）、TTL 缓存与可控 Fallback 降级。
 
 4. **LangGraph 多 Agent 状态图编排、7 大专职 Agent 并行协同 & Reflexion 反思闭环** (`agents/agent_orchestrator.py`, `agents/graph/`, `agents/tools.py`, `core/langchain_llm.py`, `memory/reflection_memory.py`)
-   - **局部替换、复用核心 Service**：编排层升级为 LangGraph 有环 `StateGraph`（`input_guard → memory_read → intent → (correction_diagnose | clarification | rag → router → [human_approval(interrupt)] → reflection_recall → 7 大专职 Agent Send 并行扇出 → composer → quality_gate → [reflect 回流重试] → memory_write)`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+   - **局部替换、复用核心 Service**：编排层升级为 LangGraph 有环 `StateGraph`（`input_guard → memory_read → intent → (correction_diagnose | clarification | rag → router → [human_approval(interrupt)] → task_decompose → reflection_recall → Wave 1 专职 Agent Send 并行扇出 → wave_gate → [Wave 2 依赖接力] → composer → quality_gate → [reflect 回流重试] → memory_write)`），完整复用意图识别、Milvus 分层 RAG、三层记忆、Monitor 性能降权与 LLM-as-Judge 评测能力。
+   - **按需复合任务拆解与 DAG 两波调度（`core/task_decomposer.py`）**：单意图请求 0ms 跳过；复合多领域请求由轻量 LLM 拆分为语义自包含、职责不越界的专属 `sub_query`（长文本支持只读附件挂载不抄原文），经 Kahn 环检测校验后按依赖波次执行——无依赖子任务 Wave 1 并发 `Send()`，存在前置依赖（如“先诊错 → 再按错因排计划”）时由 `wave_gate` 将 Wave 1 结论注入 Wave 2 接力执行，最后统一交 `composer` 融合。
    - **入口安全守卫与防注入隔离（`core/input_guard.py`）**：
      - 入口 `input_guard` 两级防线（0ms 确定性规则 + 可选灰色边界轻量 LLM 二分类）拦截 Prompt Injection / 越狱指令 / System Prompt 窃取 / 考场实时作弊；命中后直接短路至 `END`，跳过 Agent、工具与 `memory_write` 防止记忆污染；
      - 在 Agent 子图内使用 `<untrusted_reference_data>` 标签隔离 RAG 与历史记忆，防御间接提示词注入。
@@ -55,6 +56,7 @@ agents/tools.py                 14 个教育领域专职工具 + 共享分层 RA
 core/embedding.py               统一中文 Embedding 向量化服务（OpenAI 兼容 API + 离线归一化兜底）
 core/input_guard.py             前置输入安全守卫（防 Prompt Injection/越狱/套提示词/考场作弊 + 间接注入隔离）
 core/intent_recognizer.py       三路融合意图识别 + 教育结构化实体提取
+core/task_decomposer.py         复合任务按需拆解器（规则门控 + 轻量 LLM sub_query 改写 + DAG 环检测与降级）
 core/langchain_llm.py           LangChain ChatAnthropic / ChatOpenAI 协议适配工厂（适配 DeepSeek 双协议）
 core/skill_loader.py            动态 Skills 插件热加载引擎
 scripts/test_deepseek_langgraph.py DeepSeek + LangGraph bind_tools & 流式兼容最小验证 Demo
