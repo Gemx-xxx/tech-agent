@@ -34,8 +34,9 @@
    - `EscalationAgent`：人工教研/班主任非 LLM 确定性交接节点（`create_handoff_summary`），支持 LangGraph `interrupt()` 人工审批暂停与 `Command(resume=...)` 批准/驳回重定向恢复。
    - 每个专职 Agent 内置独立的 LangGraph `agent_model ⇄ ToolNode` 子图与严格白名单 JSON Schema 守卫；支持 `LANGGRAPH_LLM_PROVIDER=auto|anthropic|openai` 一键适配 DeepSeek Anthropic 兼容协议与 OpenAI `/v1` 协议，并附带最小验证脚本 `scripts/test_deepseek_langgraph.py`。
 
-5. **三层学情记忆架构** (`memory/conversation_memory.py`)
-   - **工作记忆与会话摘要（Redis）** + **情景记忆（Milvus `zhilu_episodic_memory`，以 `user_id` 为 Partition Key + HNSW/COSINE）** + **学生学情画像（Redis 持久化 KV + 用户级 `asyncio.Lock` 并发防覆盖）**，自动提炼年级、目标考试、薄弱知识点、已掌握主题和每日可用时长。
+5. **三层学情记忆与冲突消解架构** (`memory/conversation_memory.py`)
+   - **工作记忆与会话摘要（Redis）** + **情景记忆冲突消解管道（Milvus `zhilu_episodic_memory`，`user_id` Partition Key + HNSW/COSINE + `is_active`/`valid_to` 软失效）**：`_compress()` 一次 LLM 同时产出滚动摘要与原子事实，按每条事实检索 Top-3 活跃旧记忆，低相似度直通 `ADD`，高相似候选批量 1 次 LLM 裁决（`ADD / UPDATE / DELETE / NOOP`）并将冲突旧记录软失效保留成长轨迹。
+   - **学生学情画像冲突清洗（Redis 持久化 KV + Pydantic `StudentProfile` 固定 Schema + 用户级并发锁）**：LLM 增量提炼 Patch，Python 代码层执行单值非空安全覆盖、列表归一化去重及 `weak_points ↔ mastered_topics` 双向互斥状态迁移清洗。
 
 6. **动态 Skills 插件热加载与 120 条教育评测集闭环** (`core/skill_loader.py`, `skills/`, `evaluation/evaluator.py`)
    - 内置 6 大教育动态 Skills（`general_tutoring` / `knowledge_qa` / `homework_tutoring` / `study_planning` / `exam_consultation` / `course_recommendation`），支持 `POST /skills/reload` 零重启热更新。
@@ -55,7 +56,7 @@ core/skill_loader.py            动态 Skills 插件热加载引擎
 scripts/test_deepseek_langgraph.py DeepSeek + LangGraph bind_tools & 流式兼容最小验证 Demo
 mcp/knowledge_base.py           Milvus 2.5+ 强 Schema 分层知识库 + Dense/BM25 原生混合检索 (RRF)
 mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
-memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 情景向量记忆 / 并发安全学情画像）
+memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 原子事实冲突消解情景记忆 / Pydantic 强 Schema 学情画像）
 memory/reflection_memory.py     Reflexion 跨会话反思经验库（Milvus Partition Key）与 Bad Case JSONL 采集池
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
