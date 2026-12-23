@@ -62,14 +62,16 @@ class EvalResult:
 
 @dataclass
 class EvalReport:
-    timestamp:       str
-    total:           int
-    passed:          int
-    pass_rate:       float
-    avg_scores:      Dict[str, float]
-    regressions:     List[str]
-    recommendations: List[str]
-    results:         List[EvalResult]
+    timestamp:        str
+    total:            int
+    passed:           int
+    pass_rate:        float
+    avg_scores:       Dict[str, float]
+    regressions:      List[str]
+    recommendations:  List[str]
+    results:          List[EvalResult]
+    baseline_updated: bool = False
+    history_file:     Optional[str] = None
 
 
 # ── LLM-as-Judge ─────────────────────────────────────────────────────────────
@@ -222,6 +224,7 @@ class EndToEndEvaluator:
         self,
         intent_cases: Optional[List[IntentTestCase]] = None,
         dialog_cases: Optional[List[Dict[str, Any]]] = None,
+        promote_baseline: Optional[bool] = None,
     ) -> EvalReport:
         results: List[EvalResult] = []
         all_scores: Dict[str, List[float]] = {
@@ -275,7 +278,14 @@ class EndToEndEvaluator:
             results=results,
         )
         self._history.append(report)
-        self._save_baseline(report)
+
+        # 1. 无论是否退化，均按时间戳归档到 history/ 目录保留全量评测轨迹
+        report.history_file = self._archive_report(report)
+
+        # 2. 安全基线晋升门控：检测出退化或未达标时不覆写旧 baseline.json，防止污染黄金基线
+        if self._should_promote_baseline(report, promote_baseline):
+            report.baseline_updated = True
+            self._save_baseline(report)
         return report
 
     async def _evaluate_dialog_case(self, case: Dict[str, Any], case_idx: int) -> List[EvalResult]:
@@ -351,7 +361,8 @@ class EndToEndEvaluator:
         return "[评测多轮历史]\n" + "\n".join(lines)
 
     def _detect_regressions(self, current: Dict[str, float]) -> List[str]:
-        prev_report = self._history[-1] if self._history else self._baseline
+        # 优先与权威黄金基线对比（避免连续两次退化版本互相对比导致漏报）
+        prev_report = self._baseline or (self._history[-1] if self._history else None)
         if prev_report is None:
             return []
         prev = prev_report.avg_scores
@@ -364,6 +375,52 @@ class EndToEndEvaluator:
                         f"{metric}: {prev[metric]:.3f} → {value:.3f} (退化 {abs(delta):.1%})"
                     )
         return regressions
+
+    def _should_promote_baseline(
+        self,
+        report: EvalReport,
+        promote_baseline: Optional[bool],
+    ) -> bool:
+        """
+        判定是否允许将本次评测报告晋升为新基线：
+          - promote_baseline is True  : 人工显式确认覆盖基线
+          - promote_baseline is False : 仅试跑回归对比，不改动基线
+          - promote_baseline is None  : 仅在无退化（regressions 为空）且整体通过率达标时才自动晋升
+        """
+        if promote_baseline is True:
+            return True
+        if promote_baseline is False:
+            return False
+        if report.regressions:
+            return False
+        return report.pass_rate >= self.PASS_THRESHOLD
+
+    def promote_latest_as_baseline(self) -> Optional[EvalReport]:
+        """人工确认后，将最近一次评测报告显式晋升为新基线。"""
+        if not self._history:
+            return None
+        latest = self._history[-1]
+        latest.baseline_updated = True
+        self._save_baseline(latest)
+        return latest
+
+    def _archive_report(self, report: EvalReport) -> Optional[str]:
+        """将每次评测报告按时间戳归档到 <baseline_dir>/history/ 目录，完整保留历史记录。"""
+        if not self._baseline_path:
+            return None
+        try:
+            history_dir = self._baseline_path.parent / "history"
+            history_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            file_path = history_dir / f"eval_{stamp}.json"
+            file_path.write_text(
+                json.dumps(asdict(report), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return str(file_path)
+        except Exception as ex:
+            logger.warning(f"归档评测历史报告失败: {ex}")
+            return None
 
     def _recommendations(
         self,
@@ -432,6 +489,8 @@ class EndToEndEvaluator:
                 )
                 for r in data.get("results", [])
             ],
+            baseline_updated=bool(data.get("baseline_updated", False)),
+            history_file=data.get("history_file"),
         )
 
 

@@ -737,6 +737,10 @@ class EvalRunInput(BaseModel):
         default=None,
         description="可选抽样条数（例如 15 用于快速抽检；不传则运行完整 120 条内置评测集）",
     )
+    promote_baseline: Optional[bool] = Field(
+        default=None,
+        description="基线更新策略：None=仅无退化且达标时自动更新，True=人工强制晋升，False=仅试跑不覆写基线",
+    )
 
 
 @app.post("/knowledge/add", tags=["知识库"])
@@ -850,25 +854,45 @@ async def run_eval(body: Optional[EvalRunInput] = None):
     report = await _evaluator.run(
         intent_cases=intent_cases,
         dialog_cases=dialog_cases,
+        promote_baseline=body.promote_baseline if body else None,
     )
     return {
-        "dataset_size":    len(DEFAULT_INTENT_CASES) + len(DEFAULT_DIALOG_CASES),
-        "pass_rate":       report.pass_rate,
-        "total":           report.total,
-        "passed":          report.passed,
-        "avg_scores":      report.avg_scores,
-        "regressions":     report.regressions,
-        "recommendations": report.recommendations,
+        "dataset_size":     len(DEFAULT_INTENT_CASES) + len(DEFAULT_DIALOG_CASES),
+        "pass_rate":        report.pass_rate,
+        "total":            report.total,
+        "passed":           report.passed,
+        "avg_scores":       report.avg_scores,
+        "regressions":      report.regressions,
+        "recommendations":  report.recommendations,
+        "baseline_updated": report.baseline_updated,
+        "history_file":     report.history_file,
         "results": [
             {
-                "test_id":  r.test_id,
-                "passed":   r.passed,
-                "scores":   r.scores,
-                "detail":   r.detail,
-                "metadata": r.metadata,
+                "test_id":  r.get("test_id") if isinstance(r, dict) else r.test_id,
+                "passed":   r.get("passed") if isinstance(r, dict) else r.passed,
+                "scores":   r.get("scores") if isinstance(r, dict) else r.scores,
+                "detail":   r.get("detail") if isinstance(r, dict) else r.detail,
+                "metadata": r.get("metadata") if isinstance(r, dict) else r.metadata,
             }
             for r in report.results
         ],
+    }
+
+
+@app.post("/eval/baseline/promote", tags=["评测与基线"])
+async def promote_eval_baseline():
+    """人工确认后，将最近一次评测报告显式晋升归档为新基线（baseline.json）。"""
+    if _evaluator is None:
+        raise HTTPException(503, "服务未就绪")
+    report = _evaluator.promote_latest_as_baseline()
+    if report is None:
+        raise HTTPException(400, "暂无可晋升的评测记录，请先调用 POST /eval/run")
+    return {
+        "promoted": True,
+        "timestamp": report.timestamp,
+        "pass_rate": report.pass_rate,
+        "avg_scores": report.avg_scores,
+        "history_file": report.history_file,
     }
 
 
