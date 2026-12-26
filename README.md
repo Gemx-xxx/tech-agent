@@ -67,7 +67,7 @@ memory/reflection_memory.py     Reflexion 跨会话反思经验库（Milvus Part
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
 skills/                         6 大教育动态 Skills (SKILL.md)
-frontend/                       React + Vite + Three.js 3D 神经拓扑可视化控制台
+frontend/                       React + Vite + Three.js 3D 神经拓扑控制台（全量覆盖 21 个后端接口：SSE 节点流/HITL 审批/Mermaid 拓扑/Bad Case 审核/反思库/基线晋升/Prometheus 指标）
 tests/                          自动化单元测试套件
 ```
 
@@ -122,4 +122,4 @@ python -m pytest -v
 | `GET /skills` / `POST /skills/reload` | 查看或热加载 6 大教育动态 Skills |
 | `GET /monitor` / `GET /metrics` | 实时监控、路由降权状态与 Prometheus 指标 |
 | `GET /trace/tools` | 查看最近多 Agent 与工具调用轨迹 |
-| `POST /eval/run` | 运行内置 120 条教育评测集（支持 `sample_size` 抽样）并做基线回归检测 |
+| `POST /eval/run` / `POST /eval/baseline/promote` | 运行内置 120 条教育评测集（支持 `sample_size` 抽样与 `promote_baseline` 防回归覆写策略），支持历史归档与人工确认晋升黄金基线 |

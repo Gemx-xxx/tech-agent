@@ -11,7 +11,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { echoMindApi } from "../api/client";
-import { MOCK_MONITOR, MOCK_TRACES } from "../api/mockData";
+import { MOCK_METRICS, MOCK_MONITOR, MOCK_TRACES } from "../api/mockData";
 import { TiltCard3D } from "../components/TiltCard3D";
 import type { MonitorResponse, ToolTraceRecord } from "../types/echomind";
 
@@ -54,6 +54,30 @@ export function MonitorTracePage({
   );
   const [lookupId, setLookupId] = useState("");
   const [lookupMsg, setLookupMsg] = useState<string | null>(null);
+  const [metricsText, setMetricsText] = useState<string | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
+
+  const handleLoadMetrics = async () => {
+    if (metricsText !== null) {
+      setMetricsText(null);
+      return;
+    }
+    if (demoMode) {
+      setMetricsText(MOCK_METRICS);
+      return;
+    }
+    setMetricsLoading(true);
+    try {
+      const txt = await echoMindApi.getMetricsText(apiBase);
+      setMetricsText(txt);
+    } catch (err) {
+      setMetricsText(
+        `获取 /metrics 失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setMetricsLoading(false);
+    }
+  };
 
   const loadData = async () => {
     if (demoMode) {
@@ -162,16 +186,70 @@ export function MonitorTracePage({
             GET /monitor · GET /metrics (Prometheus) · GET /trace/tools · Z-score 异常检测与三态熔断器
           </div>
         </div>
-        <button
-          type="button"
-          className="btn-ghost"
-          onClick={loadData}
-          disabled={loading}
-        >
-          <RefreshCw size={14} className={loading ? "spin-slow" : ""} />
-          刷新指标
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={handleLoadMetrics}
+            disabled={metricsLoading}
+          >
+            <Activity size={14} color="#38bdf8" />
+            {metricsText !== null
+              ? "收起 Prometheus /metrics"
+              : metricsLoading
+              ? "读取中..."
+              : "查看 Prometheus /metrics"}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={loadData}
+            disabled={loading}
+          >
+            <RefreshCw size={14} className={loading ? "spin-slow" : ""} />
+            刷新指标
+          </button>
+        </div>
       </div>
+
+      {metricsText !== null && (
+        <div className="glass-panel" style={{ padding: 16 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 8,
+            }}
+          >
+            <span className="font-mono" style={{ fontSize: 12.5, color: "#7dd3fc", fontWeight: 600 }}>
+              GET /metrics · Prometheus 原始抓取指标
+            </span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: "3px 9px", fontSize: 11.5 }}
+              onClick={() => setMetricsText(null)}
+            >
+              关闭
+            </button>
+          </div>
+          <pre
+            className="glass-subcard font-mono"
+            style={{
+              margin: 0,
+              padding: 12,
+              fontSize: 11.5,
+              maxHeight: 260,
+              overflow: "auto",
+              color: "#cbd5e1",
+              lineHeight: 1.5,
+            }}
+          >
+            {metricsText}
+          </pre>
+        </div>
+      )}
 
       {error && (
         <div
@@ -663,6 +741,12 @@ export function MonitorTracePage({
                       {tr.escalated && (
                         <span className="badge badge-rose">已转接人工</span>
                       )}
+                      {tr.interrupted && (
+                        <span className="badge badge-amber">审批挂起</span>
+                      )}
+                      {tr.reflexion_retried && (
+                        <span className="badge badge-violet">Reflexion 重试</span>
+                      )}
                     </div>
                     <div
                       className="font-mono"
@@ -683,6 +767,18 @@ export function MonitorTracePage({
                         gap: 7,
                       }}
                     >
+                      {tr.graph_trace && tr.graph_trace.length > 0 && (
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            LangGraph 轨迹：
+                          </span>
+                          {tr.graph_trace.map((step, sIdx) => (
+                            <span key={`${step}-${sIdx}`} className="badge badge-cyan font-mono" style={{ fontSize: 10.5 }}>
+                              {step}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {(tr.tool_calls || []).map((tc, i) => (
                         <div
                           key={i}

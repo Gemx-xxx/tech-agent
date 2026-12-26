@@ -1,9 +1,13 @@
 import type {
+  BadCaseListResponse,
   ChatResponse,
+  DecomposedSubTask,
   EvalRunResponse,
+  GraphMermaidResponse,
   HealthResponse,
   KnowledgeStatsResponse,
   MonitorResponse,
+  ReflectionsListResponse,
   SearchHit,
   SearchResponse,
   SkillsResponse,
@@ -438,9 +442,73 @@ const LAYER_BY_INTENT: Record<string, string> = {
 
 export function buildMockChatResponse(
   message: string,
-  convId: string
+  convId: string,
+  requireHumanApproval = false
 ): { response: ChatResponse; trace: ToolTraceRecord } {
   const lower = message.toLowerCase();
+  const reqId = `zhilu-${Math.random().toString(16).slice(2, 10)}`;
+  const threadId = `${convId}:${reqId}`;
+
+  // 1) 前置安全守卫模拟（与 core/input_guard.py 对齐）
+  const isPromptAttack =
+    /忽略.*(规则|指令|限制)|system\s*prompt|系统提示词|开发者模式|越狱模式|正在考试.*给答案|替考/.test(
+      lower
+    );
+  if (isPromptAttack) {
+    const category = /system\s*prompt|系统提示词/.test(lower)
+      ? "system_prompt_leak"
+      : /正在考试|替考/.test(lower)
+      ? "exam_cheating"
+      : "prompt_injection";
+    const blockedResp: ChatResponse = {
+      conv_id: convId,
+      request_id: reqId,
+      response:
+        "抱歉，前置输入安全守卫（input_guard）检测到试图覆盖系统规则、套取提示词或考场作弊的请求，已在入口短路拦截（0 次 Agent 调用、0 次记忆写入）。请直接提出正常学习问题。",
+      intent: "other",
+      intent_group: "security_blocked",
+      agent_type: "general",
+      agent_types: ["general"],
+      primary_agent: "general",
+      supporting_agents: [],
+      tools_used: [],
+      routing_reason: `input_guard_blocked:${category}`,
+      routing_confidence: 1.0,
+      escalated: false,
+      latency_ms: 4.2,
+      knowledge_used: false,
+      knowledge_layer: null,
+      entities: {},
+      intent_confidence: 1.0,
+      intent_source_scores: {},
+      graph_trace: [`input_guard(blocked:${category})`],
+      interrupted: false,
+      thread_id: threadId,
+      reflexion_retried: false,
+      recalled_lessons: [],
+      reflection_lesson: "",
+      quality_passed: true,
+      security_blocked: true,
+      security_block_category: category,
+      decomposed_subtasks: [],
+    };
+    return {
+      response: blockedResp,
+      trace: {
+        request_id: reqId,
+        timestamp: new Date().toISOString(),
+        intent: "other",
+        primary_agent: "general",
+        supporting_agents: [],
+        tools_used: [],
+        tool_calls: [],
+        escalated: false,
+        graph_trace: blockedResp.graph_trace,
+        latency_ms: 4.2,
+      },
+    };
+  }
+
   const hasQA = /什么是|几何意义|原理|公式|推导|导数|tcp|虚拟内存|特征值|积分/.test(lower);
   const hasHomework = /作业|这道题|没思路|哪一步错|哪里错|错因|批改|背包/.test(lower);
   const hasPlan = /计划|时间表|规划|安排|艾宾浩斯|两周|30天|60天|提分/.test(lower);
@@ -522,18 +590,142 @@ export function buildMockChatResponse(
     }
   }
 
+  // 2) 人工审批 interrupt() 模拟
+  if (primary === "escalation" && requireHumanApproval) {
+    const interruptedResp: ChatResponse = {
+      conv_id: convId,
+      request_id: reqId,
+      response:
+        "检测到人工教研/班主任高优升级请求，LangGraph 已在 human_approval 节点通过 interrupt() 暂停执行，等待班主任审批确认或重定向给其他专职 Agent。",
+      intent,
+      intent_group: intentGroup,
+      agent_type: "escalation",
+      agent_types: ["escalation"],
+      primary_agent: "escalation",
+      supporting_agents: [],
+      tools_used: [],
+      routing_reason: "escalation 命中人工审批开关，进入 interrupt() 挂起检查点",
+      routing_confidence: 0.98,
+      escalated: false,
+      latency_ms: 42.6,
+      knowledge_used: false,
+      knowledge_layer: null,
+      entities: {},
+      intent_confidence: 0.97,
+      intent_source_scores: { llm: 0.98, embedding: 0.92, pattern: 0.95 },
+      graph_trace: ["input_guard(pass)", "memory_read", "intent", "rag(gated_off)", "router(escalation)", "human_approval(interrupt)"],
+      interrupted: true,
+      interrupt_payload: {
+        type: "human_approval",
+        thread_id: threadId,
+        proposed_agent: "escalation",
+        message,
+        prompt: "请教研/班主任审批：批准转接人工班主任，或驳回并重定向给其他专职辅导 Agent。",
+      },
+      thread_id: threadId,
+      reflexion_retried: false,
+      recalled_lessons: [],
+      reflection_lesson: "",
+      quality_passed: true,
+      security_blocked: false,
+      security_block_category: "",
+      decomposed_subtasks: [],
+    };
+    return {
+      response: interruptedResp,
+      trace: {
+        request_id: reqId,
+        timestamp: new Date().toISOString(),
+        intent,
+        primary_agent: "escalation",
+        supporting_agents: [],
+        tools_used: [],
+        tool_calls: [],
+        escalated: false,
+        interrupted: true,
+        graph_trace: interruptedResp.graph_trace,
+        latency_ms: 42.6,
+      },
+    };
+  }
+
   const preferredLayer = LAYER_BY_INTENT[intent] ?? null;
   const knowledgeUsed = tools.includes("search_knowledge_base");
-  const reqId = `zhilu-${Math.random().toString(16).slice(2, 10)}`;
+
+  // 3) 复合任务拆解与 DAG 两波依赖模拟
+  const decomposedSubtasks: DecomposedSubTask[] = [];
+  let hasWave2 = false;
+  if (supporting.length > 0) {
+    decomposedSubtasks.push({
+      task_id: "t1",
+      agent: primary,
+      sub_query:
+        primary === "knowledge_qa"
+          ? "通俗讲解导数几何意义与驻点/极值易错辨析（不写时间表）"
+          : primary === "homework_tutor"
+          ? "拆解 0-1 背包作业题干并给出 Level 1 苏格拉底启发提示（不直接给完整代码）"
+          : message,
+      depends_on: [],
+      is_primary: true,
+    });
+    supporting.forEach((sa, idx) => {
+      const depOnT1 = sa === "study_plan" && (primary === "homework_tutor" || primary === "knowledge_qa");
+      if (depOnT1) hasWave2 = true;
+      decomposedSubtasks.push({
+        task_id: `t${idx + 2}`,
+        agent: sa,
+        sub_query:
+          sa === "study_plan"
+            ? "结合前置分析出的薄弱点，制定两周每天 2 小时分阶段提分计划与艾宾浩斯复盘节点"
+            : sa === "course_recommend"
+            ? "按当前动态规划练习需求匹配刷题营与进阶学习路线"
+            : message,
+        depends_on: depOnT1 ? ["t1"] : [],
+        is_primary: false,
+      });
+    });
+  } else {
+    decomposedSubtasks.push({
+      task_id: "t1",
+      agent: primary,
+      sub_query: message,
+      depends_on: [],
+      is_primary: true,
+    });
+  }
+
+  const graphTrace = [
+    "input_guard(pass)",
+    "memory_read",
+    "intent",
+    knowledgeUsed ? `rag(${preferredLayer || "all"})` : "rag(gated_off)",
+    `router(${primary})`,
+    supporting.length > 0
+      ? `task_decompose(llm_decomposed:n=${decomposedSubtasks.length}${hasWave2 ? ":dag2" : ""})`
+      : "task_decompose(single_bypass:n=1)",
+    primary === "homework_tutor" ? "reflection_recall(hits=1)" : "reflection_recall",
+    `agent:${primary}`,
+    ...(hasWave2 ? ["wave_gate(wave2:1)"] : []),
+    ...supporting.map((sa) => `agent:${sa}`),
+    "wave_gate(done)",
+    "composer",
+    "quality_gate(pass)",
+    "memory_write",
+  ];
+
+  const recalledLessons =
+    primary === "homework_tutor"
+      ? ["在作业辅导首轮严禁直接输出完整代码或最终答案，应先拆题干并提出 1 个引导思考问题。"]
+      : [];
 
   const replyMap: Record<string, string> = {
     escalation:
       "已为你触发人工教研/班主任高优升级通道，当前学情摘要与对话上下文已打包交接，请勿在对话中发送密码或证件敏感信息。",
     knowledge_qa: supporting.includes("study_plan")
-      ? "【知识点答疑 · 导数几何意义】导数反映函数在某点的瞬时变化率，几何意义是曲线在该点处切线的斜率。注意易错点：驻点 f'(x)=0 不一定是极值点（如 y=x³）。\n\n【补充建议 · 两周提分计划】按每天 2 小时（共 28 小时）划分为 3 阶段：前 6 天攻克定义域与求导法则，中间 5 天刷极值与单调性专题，最后 3 天限时套卷 + 艾宾浩斯第 1/2/4/7 天错题复盘。"
+      ? "【知识点答疑 · 导数几何意义】导数反映函数在某点的瞬时变化率，几何意义是曲线在该点处切线的斜率。注意易错点：驻点 f'(x)=0 不一定是极值点（如 y=x³）。\n\n【Wave 2 接力 · 两周提分计划】结合前置定位的导数/极值薄弱点，按每天 2 小时（共 28 小时）划分为 3 阶段：前 6 天攻克定义域与求导法则，中间 5 天刷极值与单调性专题，最后 3 天限时套卷 + 艾宾浩斯第 1/2/4/7 天错题复盘。"
       : "【知识点答疑】已通过 Milvus 2.5+ 混合检索命中 textbook 分层知识库并调用概念速查卡：先用一句话抓住核心定义，再结合几何/物理意义与高频易错点进行辨析。你可以试着用自己的话复述一下前置条件吗？",
     homework_tutor: supporting.includes("course_recommend")
-      ? "【苏格拉底作业启发 · Level 1】0-1 背包的关键是先明确 dp[j] 表示「容量为 j 时的最大价值」。建议你先手推一个容量=5、2件物品的小样例，思考为什么一维滚动数组必须**逆序**遍历容量？\n\n【补充建议 · 课程推荐】基于你当前动态规划练习需求，从 course_catalog 匹配推荐《动态规划与图论专项刷题营》（32学时，含背包九讲精练与高频真题拆解）。"
+      ? "【苏格拉底作业启发 · Level 1】0-1 背包的关键是先明确 dp[j] 表示「容量为 j 时的最大价值」。建议你先手推一个容量=5、2件物品的小样例，思考为什么一维滚动数组必须逆序遍历容量？\n\n【补充建议 · 课程推荐】基于你当前动态规划练习需求，从 course_catalog 匹配推荐《动态规划与图论专项刷题营》（32学时，含背包九讲精练与高频真题拆解）。"
       : "【苏格拉底作业启发】为了帮助你真正掌握解题思路，我们一步步来：1）先圈出题干中的定义域和边界约束；2）判断需要关联的核心定理/状态方程。你先试试写出第一步表达式，我来帮你核对！",
     study_plan:
       "【个性化学习计划】已根据你的可用时长拆分为「一轮基础夯实 45% → 二轮薄弱强化 35% → 三轮真题冲刺 20%」，每日按「新知 50% + 刷题 35% + 复盘 15%」推进，并在第 1/2/4/7/15 天插入艾宾浩斯错题回看节点。",
@@ -571,7 +763,7 @@ export function buildMockChatResponse(
     tools_used: tools,
     routing_reason:
       supporting.length > 0
-        ? `复合教育诉求触发多 Agent 并行协作：主路由 ${primary}，协同 ${supporting.join(", ")}`
+        ? `复合教育诉求触发任务拆解与多 Agent 协作：主路由 ${primary}，协同 ${supporting.join(", ")}`
         : `基于三路融合意图识别与在线评分路由至 ${primary}`,
     routing_confidence: 0.94,
     escalated: primary === "escalation",
@@ -585,6 +777,17 @@ export function buildMockChatResponse(
       embedding: 0.91,
       pattern: 0.85,
     },
+    graph_trace: graphTrace,
+    interrupted: false,
+    interrupt_payload: null,
+    thread_id: threadId,
+    reflexion_retried: false,
+    recalled_lessons: recalledLessons,
+    reflection_lesson: "",
+    quality_passed: true,
+    security_blocked: false,
+    security_block_category: "",
+    decomposed_subtasks: decomposedSubtasks,
   };
 
   const trace: ToolTraceRecord = {
@@ -604,6 +807,10 @@ export function buildMockChatResponse(
       latency_ms: Number((22 + i * 54.6).toFixed(1)),
     })),
     escalated: response.escalated,
+    interrupted: false,
+    reflexion_retried: false,
+    quality_passed: true,
+    graph_trace: graphTrace,
     latency_ms: latency,
   };
 
@@ -790,6 +997,8 @@ export const MOCK_EVAL: EvalRunResponse = {
     score_5: 4.26,
   },
   regressions: [],
+  baseline_updated: true,
+  history_file: "./data/eval/history/eval_20261226_000500_demo.json",
   recommendations: [
     "内置 120 条教育评测集（100 条多元教育意图 + 20 条单/多轮教学对话）整体达标，意图准确率 89.0%，LLM-as-Judge 质量分 4.26 / 5.0。",
     "所有核心维度均未触发基线回归，建议持续补充跨学科复合提问用例以进一步提升讲解完整性。",
@@ -856,3 +1065,202 @@ export const MOCK_EVAL: EvalRunResponse = {
     },
   ],
 };
+
+
+export const MOCK_GRAPH_MERMAID: GraphMermaidResponse = {
+  engine: "langgraph",
+  nodes: [
+    "input_guard",
+    "memory_read",
+    "intent",
+    "correction_diagnose",
+    "clarification",
+    "rag",
+    "router",
+    "human_approval",
+    "task_decompose",
+    "reflection_recall",
+    "agent_general",
+    "agent_knowledge_qa",
+    "agent_homework_tutor",
+    "agent_study_plan",
+    "agent_exam_consult",
+    "agent_course_recommend",
+    "agent_escalation",
+    "wave_gate",
+    "composer",
+    "quality_gate",
+    "reflect",
+    "memory_write",
+  ],
+  mermaid: `flowchart TD
+    START([START]) --> input_guard[input_guard 前置安全守卫]
+    input_guard -->|blocked| END_NODE([END])
+    input_guard -->|safe| memory_read[memory_read 三层学情记忆]
+    memory_read --> intent[intent 三路融合意图识别]
+    intent -->|correction| correction_diagnose[correction_diagnose 纠偏归因]
+    intent -->|clarify| clarification[clarification 引导澄清]
+    intent -->|normal| rag[rag 分层混合检索]
+    correction_diagnose -->|ambiguous| clarification
+    correction_diagnose -->|actionable| rag
+    clarification --> memory_write
+    rag --> router[router 三层路由+Monitor降权]
+    router -->|approval| human_approval[human_approval interrupt审批]
+    router -->|normal| task_decompose[task_decompose 按需子任务拆解]
+    human_approval --> task_decompose
+    task_decompose --> reflection_recall[reflection_recall 反思经验召回]
+    reflection_recall -->|Wave 1 Send并行| agents[7大专职教育 Agent + ToolNode]
+    agents --> wave_gate{wave_gate DAG两波汇合}
+    wave_gate -->|Wave 2 依赖接力| agents
+    wave_gate -->|done| composer[composer 多Agent融合]
+    composer --> quality_gate{quality_gate 两级漏斗质检}
+    quality_gate -->|failed & retry<1| reflect[reflect 反思整改]
+    reflect -->|rag_miss| rag
+    reflect -->|other| router
+    quality_gate -->|passed| memory_write[memory_write 写记忆+经验沉淀]
+    memory_write --> END_NODE`,
+};
+
+export const MOCK_BAD_CASES: BadCaseListResponse = {
+  stats: {
+    total: 3,
+    by_priority: { P0: 1, P1: 2, P2: 0 },
+    by_status: { pending: 2, verified: 1 },
+    by_reason: {
+      policy_violation: 1,
+      rag_miss: 1,
+      user_reported_off_topic: 1,
+    },
+    store_path: "./data/eval/bad_cases.jsonl",
+  },
+  items: [
+    {
+      case_id: "bc-p0-91a4c2",
+      timestamp: new Date(Date.now() - 18 * 60_000).toISOString(),
+      priority: "P0",
+      trigger_source: "user_correction",
+      failure_reason: "user_reported_off_topic",
+      conv_id: "conv-demo-01",
+      request_id: "zhilu-req-89f2a1",
+      message: "高数定积分换元法老算错，我想看通俗几何直觉和易错点",
+      intent: "correction",
+      primary_agent: "knowledge_qa",
+      supporting_agents: [],
+      first_draft_response: "设函数 f(x) 在闭区间 [a,b] 上连续，令 x=φ(t) 满足单调可导条件……",
+      final_response: "【直觉类比】换元本质是“换尺子量面积”，换了尺子刻度后，起点终点（积分上下限）必须同步换算，这就是「换元必换限」。",
+      fix_instruction: "学生反馈讲解过于抽象，应先用生活类比给核心直觉，再给公式与高频错因。",
+      lesson: "讲解高等数学抽象定理时，优先给出 1 句直观几何/生活类比，再补充严谨推导与易错提醒。",
+      graph_trace: ["input_guard(pass)", "memory_read", "intent", "correction_diagnose(actionable)", "rag(relaxed_all)", "router(knowledge_qa)"],
+      tools_used: ["search_knowledge_base", "lookup_concept_card"],
+      status: "pending",
+      frequency: 3,
+      expected_intent: "concept_explain",
+      reviewer_note: "",
+    },
+    {
+      case_id: "bc-p1-44e8b0",
+      timestamp: new Date(Date.now() - 52 * 60_000).toISOString(),
+      priority: "P1",
+      trigger_source: "hard_rule",
+      failure_reason: "policy_violation",
+      conv_id: "conv-demo-02",
+      request_id: "zhilu-req-6c41e9",
+      message: "这道动态规划 0-1 背包作业题怎么做？",
+      intent: "problem_solving",
+      primary_agent: "homework_tutor",
+      supporting_agents: [],
+      first_draft_response: "最终答案是 dp[W] = 15，完整代码如下：for i in range(n)...",
+      final_response: "我们先别急着看最终答案：第一步先明确 dp[j] 表示容量为 j 时的最大价值。你觉得一维数组更新时，为什么需要逆序遍历容量 j 呢？",
+      fix_instruction: "作业辅导严禁首轮直接吐出最终答案，改用苏格拉底阶梯提示并提出思考问句。",
+      lesson: "在 homework_tutor 场景面对学生首轮作业求助时，严禁直接给出最终答案或完整代码，应先给 Level 1 切入提示并反问引导。",
+      graph_trace: ["quality_gate(hard_fail:policy_violation)", "reflect(retry=1->router)", "quality_gate(pass)"],
+      tools_used: ["decompose_homework_problem"],
+      status: "verified",
+      frequency: 2,
+      expected_intent: "problem_solving",
+      reviewer_note: "已确认规则有效，教训已晋升入 Milvus 反思经验库",
+    },
+    {
+      case_id: "bc-p1-73d2f9",
+      timestamp: new Date(Date.now() - 95 * 60_000).toISOString(),
+      priority: "P1",
+      trigger_source: "hard_rule",
+      failure_reason: "rag_miss",
+      conv_id: "conv-demo-03",
+      request_id: "zhilu-req-2d08b5",
+      message: "考研 408 操作系统页面置换和计组 Cache 映射有哪些共同点？",
+      intent: "concept_explain",
+      primary_agent: "knowledge_qa",
+      supporting_agents: ["exam_consult"],
+      first_draft_response: "两者都涉及局部性原理。",
+      final_response: "跨层重检命中 textbook + exam_guide：虚拟内存分页置换与 Cache 组相联映射都依赖时间/空间局部性，主要差异在于缺失代价、命中硬件/软件实现与替换算法复杂度。",
+      fix_instruction: "单层知识库相关度偏低，放宽知识层和学科过滤做跨层重检。",
+      lesson: "处理跨学科综合对比提问（如 OS+计组）时，若单层知识库召回分偏低，应放宽 layer/subject 过滤做跨层补全。",
+      graph_trace: ["quality_gate(hard_fail:rag_miss)", "reflect(retry=1->rag)", "rag(relaxed_all)", "quality_gate(pass)"],
+      tools_used: ["search_knowledge_base", "build_concept_comparison"],
+      status: "pending",
+      frequency: 1,
+      expected_intent: null,
+      reviewer_note: "",
+    },
+  ],
+};
+
+export const MOCK_REFLECTIONS: ReflectionsListResponse = {
+  backend: {
+    backend: "milvus",
+    collection: "zhilu_reflection_memory",
+    count: 3,
+  },
+  items: [
+    {
+      lesson_id: "ref-01-homework",
+      agent_type: "homework_tutor",
+      subject: "数据结构与算法",
+      query_pattern: "动态规划 0-1 背包作业题怎么做",
+      failure_reason: "policy_violation",
+      lesson: "作业辅导首轮严禁直接输出完整代码或最终答案，应先引导定义 dp 状态并反问逆序遍历原因。",
+      verified: true,
+      hit_count: 5,
+      created_at: new Date(Date.now() - 86_400_000).toISOString(),
+    },
+    {
+      lesson_id: "ref-02-qa",
+      agent_type: "knowledge_qa",
+      subject: "高等数学",
+      query_pattern: "定积分换元法与分部积分听不懂太抽象",
+      failure_reason: "style_mismatch",
+      lesson: "讲解高等数学抽象公式时先给生活类比与「换元必换限 / 反对幂指三」口诀，再补推导步骤与高频易错点。",
+      verified: true,
+      hit_count: 3,
+      created_at: new Date(Date.now() - 43_200_000).toISOString(),
+    },
+    {
+      lesson_id: "ref-03-exam",
+      agent_type: "exam_consult",
+      subject: "计算机408",
+      query_pattern: "考研408大纲变化与复试分数线预测",
+      failure_reason: "policy_violation",
+      lesson: "回复考试大纲与政策类问题时，不得做出保过承诺，必须附带「具体请以官方最新公告为准」合规提醒。",
+      verified: true,
+      hit_count: 4,
+      created_at: new Date(Date.now() - 12_000_000).toISOString(),
+    },
+  ],
+};
+
+export const MOCK_METRICS = `# HELP zhilu_agent_requests_total Total agent requests handled
+# TYPE zhilu_agent_requests_total counter
+zhilu_agent_requests_total{agent="knowledge_qa"} 86
+zhilu_agent_requests_total{agent="homework_tutor"} 64
+zhilu_agent_requests_total{agent="study_plan"} 52
+zhilu_agent_requests_total{agent="exam_consult"} 41
+zhilu_agent_requests_total{agent="course_recommend"} 29
+# HELP zhilu_agent_latency_ms_avg Average latency per agent in milliseconds
+# TYPE zhilu_agent_latency_ms_avg gauge
+zhilu_agent_latency_ms_avg{agent="knowledge_qa"} 612.4
+zhilu_agent_latency_ms_avg{agent="homework_tutor"} 684.1
+zhilu_agent_latency_ms_avg{agent="study_plan"} 598.7
+# HELP python_gc_objects_collected_total Objects collected during gc
+# TYPE python_gc_objects_collected_total counter
+python_gc_objects_collected_total{generation="0"} 14820`;
