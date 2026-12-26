@@ -41,6 +41,9 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
   const [reloading, setReloading] = useState(false);
 
   const [sampleSize, setSampleSize] = useState<number | null>(12);
+  const [promotePolicy, setPromotePolicy] = useState<"auto" | "dry_run" | "force">("auto");
+  const [promotingBaseline, setPromotingBaseline] = useState(false);
+  const [baselineNotice, setBaselineNotice] = useState<string | null>(null);
   const [resultFilter, setResultFilter] = useState<"all" | "passed" | "failed">("all");
   const [evalReport, setEvalReport] = useState<EvalRunResponse | null>(
     demoMode ? MOCK_EVAL : null
@@ -94,9 +97,15 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
   const handleRunEval = async () => {
     setRunningEval(true);
     setErrorMsg(null);
+    setBaselineNotice(null);
+    const promoteBaselineParam =
+      promotePolicy === "auto" ? null : promotePolicy === "force" ? true : false;
     try {
       if (demoMode) {
         await new Promise((r) => setTimeout(r, 520));
+        const shouldUpdate =
+          promoteBaselineParam === true ||
+          (promoteBaselineParam === null && MOCK_EVAL.regressions.length === 0);
         if (sampleSize) {
           const passed = Math.max(1, Math.round(sampleSize * 0.917));
           setEvalReport({
@@ -104,12 +113,23 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
             total: sampleSize,
             passed,
             pass_rate: passed / sampleSize,
+            baseline_updated: shouldUpdate,
+            history_file: `./data/eval/history/eval_${Date.now()}.json`,
           });
         } else {
-          setEvalReport(MOCK_EVAL);
+          setEvalReport({
+            ...MOCK_EVAL,
+            baseline_updated: shouldUpdate,
+            history_file: `./data/eval/history/eval_${Date.now()}.json`,
+          });
         }
       } else {
-        const payload = sampleSize ? { sample_size: sampleSize } : undefined;
+        const payload: { sample_size?: number; promote_baseline?: boolean | null } = {
+          promote_baseline: promoteBaselineParam,
+        };
+        if (sampleSize) {
+          payload.sample_size = sampleSize;
+        }
         const res = await echoMindApi.runEval(apiBase, payload);
         setEvalReport(res);
       }
@@ -117,6 +137,36 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
       setErrorMsg(err instanceof Error ? err.message : "运行评测失败");
     } finally {
       setRunningEval(false);
+    }
+  };
+
+  const handleManualPromoteBaseline = async () => {
+    setPromotingBaseline(true);
+    setErrorMsg(null);
+    setBaselineNotice(null);
+    try {
+      if (demoMode) {
+        setEvalReport((prev) => (prev ? { ...prev, baseline_updated: true } : prev));
+        setBaselineNotice("演示模式：已将最近一次评测结果人工晋升为黄金基线 baseline.json");
+      } else {
+        const res = await echoMindApi.promoteEvalBaseline(apiBase);
+        setEvalReport((prev) =>
+          prev
+            ? {
+                ...prev,
+                baseline_updated: res.promoted,
+                history_file: res.history_file ?? prev.history_file,
+              }
+            : prev
+        );
+        setBaselineNotice(
+          `已手动晋升为新黄金基线（通过率 ${(res.pass_rate * 100).toFixed(1)}%，时间戳 ${res.timestamp}）`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "手动晋升基线失败");
+    } finally {
+      setPromotingBaseline(false);
     }
   };
 
@@ -346,6 +396,20 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
               })}
             </div>
 
+            <select
+              className="input-glass"
+              style={{ width: 175, padding: "6px 8px", fontSize: 11.5 }}
+              value={promotePolicy}
+              onChange={(e) =>
+                setPromotePolicy(e.target.value as "auto" | "dry_run" | "force")
+              }
+              title="控制 baseline.json 的更新策略（退化自动保护）"
+            >
+              <option value="auto">基线策略：自动护栏</option>
+              <option value="dry_run">基线策略：仅试跑不覆写</option>
+              <option value="force">基线策略：强制更新基线</option>
+            </select>
+
             <button
               type="button"
               className="btn-primary"
@@ -354,6 +418,17 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
             >
               <Play size={14} />
               {runningEval ? "评测执行中..." : "运行端到端评测"}
+            </button>
+
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={handleManualPromoteBaseline}
+              disabled={promotingBaseline || !evalReport}
+              title="调用 POST /eval/baseline/promote 显式将最近一次评测报告归档为新黄金基线"
+            >
+              <CheckCircle2 size={14} color="#34d399" />
+              {promotingBaseline ? "晋升中..." : "手动晋升基线"}
             </button>
           </div>
         </div>
@@ -448,6 +523,7 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
                     display: "flex",
                     alignItems: "center",
                     gap: 6,
+                    flexWrap: "wrap",
                   }}
                 >
                   {(evalReport.regressions || []).length === 0 ? (
@@ -456,7 +532,29 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
                     <AlertTriangle size={15} color="#fb7185" />
                   )}
                   基线回归检测 (Baseline Regression)
+                  <span
+                    className={`badge font-mono ${
+                      evalReport.baseline_updated ? "badge-emerald" : "badge-amber"
+                    }`}
+                  >
+                    {evalReport.baseline_updated
+                      ? "baseline.json 已晋升更新"
+                      : "旧黄金基线已保护未覆写"}
+                  </span>
                 </div>
+                {evalReport.history_file && (
+                  <div
+                    className="font-mono"
+                    style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6 }}
+                  >
+                    历史归档：{evalReport.history_file}
+                  </div>
+                )}
+                {baselineNotice && (
+                  <div style={{ fontSize: 12, color: "#6ee7b7", marginBottom: 6 }}>
+                    {baselineNotice}
+                  </div>
+                )}
                 {(evalReport.regressions || []).length === 0 ? (
                   <div style={{ fontSize: 12.5, color: "#6ee7b7" }}>
                     未检测到指标回退，所有意图准确率与四维教学质量均优于或持平历史基线。

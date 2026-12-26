@@ -30,13 +30,32 @@ export interface AgentStat {
 export interface HealthResponse {
   status: string;
   platform?: string;
+  orchestration?: string;
   agents: Record<string, AgentStat>;
+}
+
+export interface DecomposedSubTask {
+  task_id: string;
+  agent: string;
+  sub_query: string;
+  depends_on: string[];
+  include_raw_material?: boolean;
+  is_primary?: boolean;
 }
 
 export interface ChatRequest {
   message: string;
   user_id: string;
   conv_id?: string | null;
+  require_human_approval?: boolean;
+  thread_id?: string | null;
+}
+
+export interface ChatResumeRequest {
+  thread_id: string;
+  approved: boolean;
+  note?: string;
+  redirect_agent?: string | null;
 }
 
 export interface ChatResponse {
@@ -59,11 +78,140 @@ export interface ChatResponse {
   entities: Record<string, string[]>;
   intent_confidence: number;
   intent_source_scores: Record<string, number>;
+  // LangGraph / Reflexion / Security / Task Decompose 扩展字段
+  graph_trace?: string[];
+  interrupted?: boolean;
+  interrupt_payload?: Record<string, unknown> | null;
+  thread_id?: string;
+  reflexion_retried?: boolean;
+  recalled_lessons?: string[];
+  reflection_lesson?: string;
+  quality_passed?: boolean;
+  security_blocked?: boolean;
+  security_block_category?: string;
+  decomposed_subtasks?: DecomposedSubTask[];
+}
+
+export interface ChatStreamEvent {
+  event: "node" | "interrupt" | "final" | string;
+  node?: string;
+  data?: ChatResponse | Record<string, unknown>;
+  payload?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface GraphMermaidResponse {
+  engine: string;
+  nodes: string[];
+  mermaid: string;
+}
+
+export interface FeedbackRequest {
+  request_id?: string;
+  conv_id?: string;
+  user_id?: string;
+  message: string;
+  assistant_reply?: string;
+  helpful: boolean;
+  failure_reason?: string;
+  comment?: string;
+  expected_intent?: string | null;
+  lesson?: string | null;
+  primary_agent?: string | null;
+  subject?: string;
+}
+
+export interface FeedbackResponse {
+  accepted: boolean;
+  helpful: boolean;
+  bad_case_id: string | null;
+  priority?: string;
+  frequency?: number;
+  learned_intent: boolean;
+}
+
+export interface BadCaseRecord {
+  case_id: string;
+  timestamp: string;
+  priority: "P0" | "P1" | "P2" | string;
+  trigger_source: string;
+  failure_reason: string;
+  user_id_hash?: string;
+  conv_id: string;
+  request_id: string;
+  message: string;
+  intent: string | null;
+  primary_agent: string | null;
+  supporting_agents: string[];
+  first_draft_response: string;
+  final_response: string;
+  fix_instruction: string;
+  lesson: string;
+  graph_trace: string[];
+  tools_used: string[];
+  status: "pending" | "verified" | "fixed" | "dismissed" | string;
+  frequency: number;
+  expected_intent?: string | null;
+  reviewer_note?: string;
+}
+
+export interface BadCaseStats {
+  total: number;
+  by_priority?: Record<string, number>;
+  by_status?: Record<string, number>;
+  by_reason?: Record<string, number>;
+  store_path?: string;
+  [key: string]: unknown;
+}
+
+export interface BadCaseListResponse {
+  stats: BadCaseStats;
+  items: BadCaseRecord[];
+}
+
+export interface BadCaseVerifyRequest {
+  status: "verified" | "fixed" | "dismissed";
+  expected_intent?: string | null;
+  lesson?: string | null;
+  promote_lesson?: boolean;
+  reviewer_note?: string;
+  subject?: string;
+}
+
+export interface BadCaseVerifyResponse {
+  case_id: string;
+  status: string;
+  learned_intent: boolean;
+  promoted_lesson_id: string | null;
+  record: BadCaseRecord;
+}
+
+export interface ReflectionLessonItem {
+  lesson_id: string;
+  agent_type: string;
+  subject: string;
+  query_pattern: string;
+  failure_reason: string;
+  lesson: string;
+  verified: boolean;
+  hit_count: number;
+  score?: number;
+  created_at: string;
+}
+
+export interface ReflectionsListResponse {
+  backend: {
+    backend: string;
+    collection?: string;
+    count?: number;
+  };
+  items: ReflectionLessonItem[];
 }
 
 export interface ToolCallDetail {
   tool_name?: string;
   agent?: string;
+  agent_type?: string;
   success?: boolean;
   fallback_used?: boolean;
   cached?: boolean;
@@ -82,6 +230,10 @@ export interface ToolTraceRecord {
   tools_used: string[];
   tool_calls: ToolCallDetail[];
   escalated: boolean;
+  interrupted?: boolean;
+  reflexion_retried?: boolean;
+  quality_passed?: boolean;
+  graph_trace?: string[];
   latency_ms: number;
 }
 
@@ -226,6 +378,7 @@ export interface EvalRunPayload {
   intent_cases?: Array<{ message: string; expected_intent: string }>;
   dialog_cases?: Array<{ question?: string; turns?: string[] }>;
   sample_size?: number;
+  promote_baseline?: boolean | null;
 }
 
 export interface EvalRunResponse {
@@ -236,5 +389,15 @@ export interface EvalRunResponse {
   avg_scores: Record<string, number>;
   regressions: string[];
   recommendations: string[];
+  baseline_updated?: boolean;
+  history_file?: string | null;
   results: EvalCaseResult[];
+}
+
+export interface EvalBaselinePromoteResponse {
+  promoted: boolean;
+  timestamp: string;
+  pass_rate: number;
+  avg_scores: Record<string, number>;
+  history_file?: string | null;
 }

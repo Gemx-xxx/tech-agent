@@ -4,6 +4,7 @@ import {
   Award,
   Cpu,
   Database,
+  GitBranch,
   MessageSquareCode,
   PlugZap,
   Sparkles,
@@ -12,12 +13,13 @@ import { echoMindApi, getSavedApiBase, saveApiBase } from "./api/client";
 import { MOCK_HEALTH } from "./api/mockData";
 import { AmbientStarfield3D } from "./components/AmbientStarfield3D";
 import { ChatStudioPage } from "./pages/ChatStudioPage";
+import { GovernanceLabPage } from "./pages/GovernanceLabPage";
 import { KnowledgeLabPage } from "./pages/KnowledgeLabPage";
 import { MonitorTracePage } from "./pages/MonitorTracePage";
 import { SkillsEvalPage } from "./pages/SkillsEvalPage";
 import type { AgentStat, ToolTraceRecord } from "./types/echomind";
 
-type NavKey = "chat" | "knowledge" | "monitor" | "skills";
+type NavKey = "chat" | "knowledge" | "governance" | "monitor" | "skills";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavKey>("chat");
@@ -72,11 +74,11 @@ export function App() {
                   知路 ZhiLu <span style={{ color: "#38bdf8" }}>v3.0</span>
                 </span>
                 <span className="badge badge-cyan font-mono" style={{ fontSize: 10 }}>
-                  Milvus 2.5 Hybrid RAG
+                  LangGraph + Milvus 2.5
                 </span>
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                7 大教育专职 Agent 协同辅导平台 · 三层学情记忆 · WebGL 3D 拓扑
+                7 大教育 Agent 协同 · 任务拆解 &amp; 两波 DAG · Reflexion 反思 · 前置安全守卫
               </div>
             </div>
           </div>
@@ -97,6 +99,14 @@ export function App() {
             >
               <Database size={15} />
               Milvus 分层知识库
+            </button>
+            <button
+              type="button"
+              className={`nav-tab ${activeTab === "governance" ? "active" : ""}`}
+              onClick={() => setActiveTab("governance")}
+            >
+              <GitBranch size={15} />
+              LangGraph &amp; 反思治理
             </button>
             <button
               type="button"
@@ -193,6 +203,9 @@ export function App() {
           )}
           {activeTab === "knowledge" && (
             <KnowledgeLabPage apiBase={apiBase} demoMode={demoMode} />
+          )}
+          {activeTab === "governance" && (
+            <GovernanceLabPage apiBase={apiBase} demoMode={demoMode} />
           )}
           {activeTab === "monitor" && (
             <MonitorTracePage
