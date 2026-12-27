@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import DOMPurify from "dompurify";
 import {
   AlertTriangle,
   BookMarked,
@@ -38,6 +39,8 @@ const AGENT_FILTER_OPTIONS = [
   { key: "general", label: "general" },
 ];
 
+let _mermaidInitialized = false;
+
 export function GovernanceLabPage({
   apiBase,
   demoMode,
@@ -76,50 +79,99 @@ export function GovernanceLabPage({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const renderCounterRef = useRef(0);
 
-  const loadAll = async () => {
+  const loadGraph = async (signal?: AbortSignal) => {
     if (demoMode) {
       setGraphData(MOCK_GRAPH_MERMAID);
+      return;
+    }
+    try {
+      const gRes = await echoMindApi.getGraphMermaid(apiBase, signal);
+      if (!signal?.aborted) setGraphData(gRes);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "加载 LangGraph 拓扑失败");
+    }
+  };
+
+  const loadBadCases = async (signal?: AbortSignal) => {
+    if (demoMode) {
       const filteredCases = MOCK_BAD_CASES.items.filter((item) => {
         if (priorityFilter !== "all" && item.priority !== priorityFilter) return false;
         if (statusFilter !== "all" && item.status !== statusFilter) return false;
         return true;
       });
       setBadCases({ ...MOCK_BAD_CASES, items: filteredCases });
+      return;
+    }
+    try {
+      const bRes = await echoMindApi.listBadCases(
+        apiBase,
+        { priority: priorityFilter, status: statusFilter, limit: 50 },
+        signal
+      );
+      if (!signal?.aborted) setBadCases(bRes);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "加载 Bad Case 失败");
+    }
+  };
+
+  const loadReflections = async (signal?: AbortSignal) => {
+    if (demoMode) {
       const filteredRefs = MOCK_REFLECTIONS.items.filter(
         (r) => reflectionAgentFilter === "all" || r.agent_type === reflectionAgentFilter
       );
       setReflections({ ...MOCK_REFLECTIONS, items: filteredRefs });
-      setErrorMsg(null);
       return;
     }
-
-    setLoading(true);
-    setErrorMsg(null);
     try {
-      const [gRes, bRes, rRes] = await Promise.all([
-        echoMindApi.getGraphMermaid(apiBase),
-        echoMindApi.listBadCases(apiBase, {
-          priority: priorityFilter,
-          status: statusFilter,
-          limit: 50,
-        }),
-        echoMindApi.listReflections(apiBase, reflectionAgentFilter, 50),
-      ]);
-      setGraphData(gRes);
-      setBadCases(bRes);
-      setReflections(rRes);
+      const rRes = await echoMindApi.listReflections(apiBase, reflectionAgentFilter, 50, signal);
+      if (!signal?.aborted) setReflections(rRes);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "加载 LangGraph 与反思治理数据失败");
-    } finally {
-      setLoading(false);
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "加载反思经验库失败");
     }
   };
 
-  useEffect(() => {
-    loadAll();
-  }, [apiBase, demoMode, priorityFilter, statusFilter, reflectionAgentFilter]);
+  const loadAll = async (signal?: AbortSignal) => {
+    setErrorMsg(null);
+    if (demoMode) {
+      await Promise.all([loadGraph(), loadBadCases(), loadReflections()]);
+      return;
+    }
+    setLoading(true);
+    try {
+      await Promise.all([
+        loadGraph(signal),
+        loadBadCases(signal),
+        loadReflections(signal),
+      ]);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  };
 
-  // 使用开源库 mermaid 按需动态渲染 LangGraph 状态图 SVG
+  // 拆分按需拉取，避免切换 Bad Case 或反思筛选时重复拉取 /graph/mermaid
+  useEffect(() => {
+    const controller = new AbortController();
+    setErrorMsg(null);
+    loadGraph(controller.signal);
+    return () => controller.abort();
+  }, [apiBase, demoMode]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadBadCases(controller.signal);
+    return () => controller.abort();
+  }, [apiBase, demoMode, priorityFilter, statusFilter]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadReflections(controller.signal);
+    return () => controller.abort();
+  }, [apiBase, demoMode, reflectionAgentFilter]);
+
+  // 使用开源库 mermaid + DOMPurify 双重安全渲染 LangGraph 状态图 SVG
   useEffect(() => {
     let cancelled = false;
     const dsl = graphData?.mermaid?.trim();
@@ -132,25 +184,31 @@ export function GovernanceLabPage({
       try {
         const mermaidMod = await import("mermaid");
         const mermaid = mermaidMod.default;
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: "dark",
-          securityLevel: "strict",
-          themeVariables: {
-            primaryColor: "#132247",
-            primaryTextColor: "#eef4ff",
-            primaryBorderColor: "#38bdf8",
-            lineColor: "#7dd3fc",
-            secondaryColor: "#1e1b4b",
-            tertiaryColor: "#0f172a",
-            fontFamily: "Inter, system-ui, sans-serif",
-          },
-        });
+        if (!_mermaidInitialized) {
+          mermaid.initialize({
+            startOnLoad: false,
+            theme: "dark",
+            securityLevel: "strict",
+            themeVariables: {
+              primaryColor: "#132247",
+              primaryTextColor: "#eef4ff",
+              primaryBorderColor: "#38bdf8",
+              lineColor: "#7dd3fc",
+              secondaryColor: "#1e1b4b",
+              tertiaryColor: "#0f172a",
+              fontFamily: "system-ui, -apple-system, sans-serif",
+            },
+          });
+          _mermaidInitialized = true;
+        }
         renderCounterRef.current += 1;
         const uniqueId = `zhilu-graph-${mermaidRenderId}-${renderCounterRef.current}`;
         const { svg } = await mermaid.render(uniqueId, dsl);
+        const sanitizedSvg = DOMPurify.sanitize(svg, {
+          USE_PROFILES: { svg: true, svgFilters: true },
+        });
         if (!cancelled) {
-          setRenderedSvg(svg);
+          setRenderedSvg(sanitizedSvg);
           setMermaidErr(null);
         }
       } catch (err) {
@@ -242,13 +300,22 @@ export function GovernanceLabPage({
         reviewer_note: verifyNote.trim(),
         subject: verifySubject.trim() || "通用",
       });
-      setSelectedCase(res.record);
+      // 兼容返回完整 record 或精简响应，避免审核提交后展开面板被 undefined 折叠
+      setSelectedCase(
+        res.record ?? {
+          ...selectedCase,
+          status: res.status,
+          lesson: res.lesson ?? verifyLesson.trim() ?? selectedCase.lesson,
+          expected_intent: verifyExpectedIntent.trim() || selectedCase.expected_intent,
+          reviewer_note: verifyNote.trim() || selectedCase.reviewer_note,
+        }
+      );
       setVerifyMsg(
         `审核完成 (${res.status})${
           res.promoted_lesson_id ? ` · 教训已晋升入反思库 (${res.promoted_lesson_id})` : ""
         }${res.learned_intent ? " · 已同步在线纠正意图模板" : ""}`
       );
-      await loadAll();
+      await Promise.all([loadBadCases(), loadReflections()]);
     } catch (err) {
       setVerifyMsg(err instanceof Error ? `审核失败：${err.message}` : "审核失败");
     } finally {
@@ -278,7 +345,7 @@ export function GovernanceLabPage({
         <button
           type="button"
           className="btn-ghost"
-          onClick={loadAll}
+          onClick={() => loadAll()}
           disabled={loading}
         >
           <RefreshCw size={14} className={loading ? "spin-slow" : ""} />
@@ -432,7 +499,7 @@ export function GovernanceLabPage({
               P1: {badCases?.stats?.by_priority?.P1 ?? 0}
             </span>
             <span className="badge badge-indigo font-mono">
-              总计: {badCases?.stats?.total ?? 0}
+              总计: {badCases?.stats?.unique_cases ?? badCases?.stats?.total ?? badCases?.items?.length ?? 0}
             </span>
           </div>
 
@@ -719,8 +786,8 @@ export function GovernanceLabPage({
           </div>
         ) : (
           <div className="cards-grid-3">
-            {(reflections?.items || []).map((item) => (
-              <TiltCard3D key={item.lesson_id}>
+            {(reflections?.items || []).map((item, idx) => (
+              <TiltCard3D key={item.lesson_id || item.id || `${item.agent_type}-${idx}`}>
                 <div style={{ padding: 15, display: "flex", flexDirection: "column", gap: 8, height: "100%" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="badge badge-cyan font-mono">{item.agent_type}</span>

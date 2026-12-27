@@ -77,9 +77,17 @@ def validate_tool_input(spec: AgentToolSpec, args: Any) -> None:
                 raise ValueError(f"参数 {key} 类型错误，期望 {expected}")
 
 
+_ARGS_MODEL_CACHE: Dict[str, Type[BaseModel]] = {}
+
+
 def _build_args_model(spec: AgentToolSpec) -> Type[BaseModel]:
-    """根据 AgentToolSpec.input_schema 动态生成 Pydantic 参数模型供 bind_tools 使用。"""
+    """根据 AgentToolSpec.input_schema 缓存生成 Pydantic 参数模型，避免每轮请求重复 create_model 泄漏类对象。"""
     schema = spec.input_schema or {}
+    cache_key = f"{spec.name}|{json.dumps(schema, sort_keys=True, ensure_ascii=False)}"
+    cached = _ARGS_MODEL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     properties = schema.get("properties", {})
     required_set = set(schema.get("required", []))
     py_type_map: Dict[str, Any] = {
@@ -102,11 +110,13 @@ def _build_args_model(spec: AgentToolSpec) -> Type[BaseModel]:
 
     extra_mode = "forbid" if schema.get("additionalProperties") is False else "allow"
     model_name = f"ToolArgs_{spec.name}"
-    return create_model(
+    model = create_model(
         model_name,
         __config__=ConfigDict(extra=extra_mode),
         **fields,
     )
+    _ARGS_MODEL_CACHE[cache_key] = model
+    return model
 
 
 def spec_to_langchain_tool(spec: AgentToolSpec) -> StructuredTool:

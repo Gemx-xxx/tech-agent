@@ -13,6 +13,7 @@ import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class LangGraphLLMConfig:
     temperature: float = 0.2
     max_tokens: int = 1024
     timeout: float = 60.0
+    streaming: bool = True
 
 
 def normalize_deepseek_openai_base_url(base_url: Optional[str]) -> Optional[str]:
@@ -47,6 +49,8 @@ def resolve_llm_config(
     provider: Optional[str] = None,
     temperature: float = 0.2,
     max_tokens: int = 1024,
+    timeout: float = 60.0,
+    streaming: bool = True,
 ) -> LangGraphLLMConfig:
     """解析环境变量与调用方参数，得到标准化的 LangGraphLLMConfig。"""
     raw_provider = (provider or os.getenv("LANGGRAPH_LLM_PROVIDER", "auto")).strip().lower()
@@ -59,9 +63,10 @@ def resolve_llm_config(
     openai_model = os.getenv("OPENAI_MODEL", "").strip()
 
     if raw_provider == "auto":
+        parsed_path = urlparse(base_url).path.rstrip("/").lower() if base_url else ""
         if openai_key and os.getenv("LANGGRAPH_PREFER_OPENAI", "").strip().lower() in {"1", "true", "yes"}:
             resolved_provider = "openai"
-        elif base_url and "/v1" in base_url.lower() and "/anthropic" not in base_url.lower():
+        elif parsed_path.endswith("/v1") and "/anthropic" not in parsed_path:
             resolved_provider = "openai"
         else:
             resolved_provider = "anthropic"
@@ -79,6 +84,8 @@ def resolve_llm_config(
             base_url=eff_base,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
+            streaming=streaming,
         )
 
     return LangGraphLLMConfig(
@@ -88,6 +95,8 @@ def resolve_llm_config(
         base_url=base_url.strip() if base_url else None,
         temperature=temperature,
         max_tokens=max_tokens,
+        timeout=timeout,
+        streaming=streaming,
     )
 
 
@@ -106,7 +115,7 @@ def build_chat_model(config: LangGraphLLMConfig) -> Any:
             "temperature": config.temperature,
             "max_tokens": config.max_tokens,
             "timeout": config.timeout,
-            "streaming": True,
+            "streaming": config.streaming,
         }
         if config.base_url:
             kwargs["base_url"] = config.base_url
@@ -120,7 +129,7 @@ def build_chat_model(config: LangGraphLLMConfig) -> Any:
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
         "timeout": config.timeout,
-        "streaming": True,
+        "streaming": config.streaming,
     }
     if config.base_url:
         kwargs["anthropic_api_url"] = config.base_url

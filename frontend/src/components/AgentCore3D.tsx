@@ -32,14 +32,7 @@ const AGENT_NODES: NodeMeta[] = [
   { key: "escalation", label: "班主任 Handoff", color: "#fb7185", angle: 5.4, radius: 4.15, yOffset: 0.45 },
 ];
 
-interface HudPos {
-  key: string;
-  label: string;
-  x: number;
-  y: number;
-  visible: boolean;
-  color: string;
-}
+const BEAM_SEGMENTS = 28;
 
 export function AgentCore3D({
   isThinking,
@@ -52,7 +45,8 @@ export function AgentCore3D({
   onSelectAgent,
 }: AgentCore3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const [hudPositions, setHudPositions] = useState<HudPos[]>([]);
+  const hudRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
 
   const stateRef = useRef({
     isThinking,
@@ -79,15 +73,22 @@ export function AgentCore3D({
     const width = container.clientWidth || 540;
     const height = container.clientHeight || 420;
 
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: "high-performance",
+      });
+    } catch {
+      setWebglUnavailable(true);
+      return;
+    }
+
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
     camera.position.set(0, 1.8, 10.6);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-      powerPreference: "high-performance",
-    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x000000, 0);
@@ -199,15 +200,20 @@ export function AgentCore3D({
       beam: THREE.Line;
       packet: THREE.Mesh;
       beamCurve: THREE.QuadraticBezierCurve3;
+      beamPositions: Float32Array;
+      beamPosAttr: THREE.BufferAttribute;
     }> = [];
 
     const clickableMeshes: THREE.Mesh[] = [];
+    // 7 个节点共享同一组基础几何体（21 -> 3 个几何体实例）
+    const sharedSphereGeo = new THREE.SphereGeometry(0.42, 24, 24);
+    const sharedHaloRingGeo = new THREE.RingGeometry(0.54, 0.62, 32);
+    const sharedPacketGeo = new THREE.SphereGeometry(0.11, 12, 12);
 
     for (const meta of AGENT_NODES) {
       const group = new THREE.Group();
       const colorObj = new THREE.Color(meta.color);
 
-      const sphereGeo = new THREE.SphereGeometry(0.42, 24, 24);
       const sphereMat = new THREE.MeshStandardMaterial({
         color: colorObj,
         emissive: colorObj,
@@ -215,31 +221,35 @@ export function AgentCore3D({
         roughness: 0.2,
         metalness: 0.55,
       });
-      const mesh = new THREE.Mesh(sphereGeo, sphereMat);
+      const mesh = new THREE.Mesh(sharedSphereGeo, sphereMat);
       mesh.userData = { agentKey: meta.key };
       clickableMeshes.push(mesh);
       group.add(mesh);
 
-      const haloRingGeo = new THREE.RingGeometry(0.54, 0.62, 32);
       const haloRingMat = new THREE.MeshBasicMaterial({
         color: colorObj,
         side: THREE.DoubleSide,
         transparent: true,
         opacity: 0.45,
       });
-      const halo = new THREE.Mesh(haloRingGeo, haloRingMat);
+      const halo = new THREE.Mesh(sharedHaloRingGeo, haloRingMat);
       halo.rotation.x = Math.PI / 2;
       group.add(halo);
 
       rootGroup.add(group);
 
-      // Curved beam connecting center (0,0,0) to satellite
+      // 预分配动态 GPU BufferAttribute，后续每帧就地更新避免 420 次/秒重建 Buffer
       const curve = new THREE.QuadraticBezierCurve3(
         new THREE.Vector3(0, 0, 0),
         new THREE.Vector3(0, 1.0, 0),
         new THREE.Vector3(meta.radius, 0, 0)
       );
-      const beamGeo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(28));
+      const beamPositions = new Float32Array((BEAM_SEGMENTS + 1) * 3);
+      const beamPosAttr = new THREE.BufferAttribute(beamPositions, 3);
+      beamPosAttr.setUsage(THREE.DynamicDrawUsage);
+      const beamGeo = new THREE.BufferGeometry();
+      beamGeo.setAttribute("position", beamPosAttr);
+
       const beamMat = new THREE.LineBasicMaterial({
         color: colorObj,
         transparent: true,
@@ -248,16 +258,25 @@ export function AgentCore3D({
       const beam = new THREE.Line(beamGeo, beamMat);
       rootGroup.add(beam);
 
-      const packetGeo = new THREE.SphereGeometry(0.11, 12, 12);
       const packetMat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
         opacity: 0,
       });
-      const packet = new THREE.Mesh(packetGeo, packetMat);
+      const packet = new THREE.Mesh(sharedPacketGeo, packetMat);
       rootGroup.add(packet);
 
-      nodeObjects.push({ meta, group, mesh, halo, beam, packet, beamCurve: curve });
+      nodeObjects.push({
+        meta,
+        group,
+        mesh,
+        halo,
+        beam,
+        packet,
+        beamCurve: curve,
+        beamPositions,
+        beamPosAttr,
+      });
     }
 
     // Drag-to-orbit + click raycast
@@ -331,11 +350,17 @@ export function AgentCore3D({
     resizeObserver.observe(container);
 
     let rafId = 0;
+    let contextLost = false;
     const clock = new THREE.Clock();
     const tmpVec = new THREE.Vector3();
-    let frameCounter = 0;
+    const scratchScaleVec = new THREE.Vector3();
+    const scratchCurvePt = new THREE.Vector3();
 
     const animate = () => {
+      if (document.hidden || contextLost) {
+        rafId = 0;
+        return;
+      }
       const t = clock.getElapsedTime();
       const {
         isThinking: thinking,
@@ -379,7 +404,6 @@ export function AgentCore3D({
       camera.position.z += (zoom - camera.position.z) * 0.08;
       camera.lookAt(0, 0, 0);
 
-      const nextHud: HudPos[] = [];
       const w = container.clientWidth || 540;
       const h = container.clientHeight || 420;
 
@@ -396,18 +420,26 @@ export function AgentCore3D({
         const isPrimary = primary === node.meta.key;
         const isSupport = supporting.includes(node.meta.key);
         const isSelected = selected === node.meta.key;
-        const active = thinking || isPrimary || isSupport || isSelected;
 
         const targetScale = isPrimary ? 1.38 : isSupport || isSelected ? 1.18 : 0.92;
-        node.mesh.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), 0.12);
+        scratchScaleVec.setScalar(targetScale);
+        node.mesh.scale.lerp(scratchScaleVec, 0.12);
 
         const mat = node.mesh.material as THREE.MeshStandardMaterial;
         mat.emissiveIntensity = isPrimary ? 1.55 : isSupport ? 1.1 : thinking ? 0.85 : 0.45;
 
-        // Update curved beam geometry
+        // 就地更新预分配顶点缓冲，0 对象分配
         node.beamCurve.v1.set(x * 0.5, y + 1.15, z * 0.5);
         node.beamCurve.v2.set(x, y, z);
-        node.beam.geometry.setFromPoints(node.beamCurve.getPoints(28));
+        const posArr = node.beamPositions;
+        for (let s = 0; s <= BEAM_SEGMENTS; s++) {
+          node.beamCurve.getPoint(s / BEAM_SEGMENTS, scratchCurvePt);
+          const offset = s * 3;
+          posArr[offset] = scratchCurvePt.x;
+          posArr[offset + 1] = scratchCurvePt.y;
+          posArr[offset + 2] = scratchCurvePt.z;
+        }
+        node.beamPosAttr.needsUpdate = true;
 
         const beamMat = node.beam.material as THREE.LineBasicMaterial;
         beamMat.opacity = isPrimary ? 0.95 : isSupport ? 0.65 : thinking ? 0.48 : 0.16;
@@ -415,46 +447,79 @@ export function AgentCore3D({
         const packetMat = node.packet.material as THREE.MeshBasicMaterial;
         if (isPrimary || isSupport || thinking) {
           const progress = (t * (isPrimary ? 1.35 : 0.9) + i * 0.25) % 1;
-          const pt = node.beamCurve.getPoint(progress);
-          node.packet.position.copy(pt);
+          node.beamCurve.getPoint(progress, scratchCurvePt);
+          node.packet.position.copy(scratchCurvePt);
           packetMat.opacity = isPrimary ? 0.95 : 0.65;
-          packetMat.color.set(isEscalated && node.meta.key === "escalation" ? "#fb7185" : node.meta.color);
+          packetMat.color.set(
+            isEscalated && node.meta.key === "escalation" ? "#fb7185" : node.meta.color
+          );
         } else {
           packetMat.opacity = 0;
         }
 
-        // Project 3D position to 2D overlay
+        // 通过 DOM ref 直接更新 translate3d，彻底消除每秒 30 次 React 重渲染
         node.group.getWorldPosition(tmpVec);
         tmpVec.y += 0.65;
         tmpVec.project(camera);
-        const screenX = (tmpVec.x * 0.5 + 0.5) * w;
-        const screenY = (-tmpVec.y * 0.5 + 0.5) * h;
-
-        nextHud.push({
-          key: node.meta.key,
-          label: node.meta.label,
-          x: screenX,
-          y: screenY,
-          visible: tmpVec.z < 1 && active ? true : tmpVec.z < 1,
-          color: node.meta.color,
-        });
+        const hudEl = hudRefs.current[node.meta.key];
+        if (hudEl) {
+          const visible = tmpVec.z > -1 && tmpVec.z < 1;
+          if (visible) {
+            const screenX = (tmpVec.x * 0.5 + 0.5) * w;
+            const screenY = (-tmpVec.y * 0.5 + 0.5) * h;
+            hudEl.style.transform = `translate3d(${screenX.toFixed(1)}px, ${screenY.toFixed(1)}px, 0) translate(-50%, -50%)`;
+            hudEl.style.opacity = "1";
+          } else {
+            hudEl.style.opacity = "0";
+          }
+        }
       }
 
       renderer.render(scene, camera);
-
-      // Update React HUD labels every 2 frames for silky smoothness + low React overhead
-      frameCounter++;
-      if (frameCounter % 2 === 0) {
-        setHudPositions(nextHud);
-      }
-
       rafId = requestAnimationFrame(animate);
     };
 
-    animate();
+    const startLoop = () => {
+      if (!rafId && !document.hidden && !contextLost) {
+        clock.getDelta();
+        rafId = requestAnimationFrame(animate);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    const onContextRestored = () => {
+      contextLost = false;
+      startLoop();
+    };
+    dom.addEventListener("webglcontextlost", onContextLost);
+    dom.addEventListener("webglcontextrestored", onContextRestored);
+
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      dom.removeEventListener("webglcontextlost", onContextLost);
+      dom.removeEventListener("webglcontextrestored", onContextRestored);
       resizeObserver.disconnect();
       dom.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
@@ -473,14 +538,14 @@ export function AgentCore3D({
       orbitTrackMat.dispose();
       haloGeo.dispose();
       haloMat.dispose();
+      sharedSphereGeo.dispose();
+      sharedHaloRingGeo.dispose();
+      sharedPacketGeo.dispose();
       nodeObjects.forEach((n) => {
-        n.mesh.geometry.dispose();
         (n.mesh.material as THREE.Material).dispose();
-        n.halo.geometry.dispose();
         (n.halo.material as THREE.Material).dispose();
         n.beam.geometry.dispose();
         (n.beam.material as THREE.Material).dispose();
-        n.packet.geometry.dispose();
         (n.packet.material as THREE.Material).dispose();
       });
       renderer.dispose();
@@ -496,6 +561,55 @@ export function AgentCore3D({
     const foundKey = Object.keys(agentStats).find((k) => k.startsWith(agentKey));
     return foundKey ? agentStats[foundKey] : undefined;
   };
+
+  if (webglUnavailable) {
+    return (
+      <div
+        className="glass-subcard"
+        style={{
+          padding: 18,
+          minHeight: 240,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div className="badge badge-amber" style={{ alignSelf: "flex-start" }}>
+          当前环境未启用 WebGL · 已自动降级为 2D 节点视图
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))", gap: 8 }}>
+          {AGENT_NODES.map((node) => {
+            const stat = findStat(node.key);
+            const active =
+              primaryAgent === node.key ||
+              supportingAgents.includes(node.key) ||
+              selectedAgent === node.key;
+            return (
+              <button
+                key={node.key}
+                type="button"
+                className="btn-ghost"
+                style={{
+                  justifyContent: "space-between",
+                  padding: "8px 10px",
+                  borderColor: active ? node.color : undefined,
+                  background: active ? "rgba(56,189,248,0.14)" : undefined,
+                }}
+                onClick={() => onSelectAgent(node.key)}
+              >
+                <span>{node.label}</span>
+                {stat && (
+                  <span className="font-mono" style={{ fontSize: 11, color: "#94a3b8" }}>
+                    {(stat.routing_score * 100).toFixed(0)}分
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -513,23 +627,21 @@ export function AgentCore3D({
     >
       <div ref={mountRef} style={{ width: "100%", height: "100%" }} />
 
-      {/* Projected 3D Agent HUD Tags */}
-      {hudPositions.map((hud) => {
-        if (!hud.visible) return null;
-        const isPrimary = primaryAgent === hud.key;
-        const isSupport = supportingAgents.includes(hud.key);
-        const isSelected = selectedAgent === hud.key;
-        const stat = findStat(hud.key);
+      {/* Projected 3D Agent HUD Tags (static DOM nodes moved via translate3d ref) */}
+      {AGENT_NODES.map((meta) => {
+        const isPrimary = primaryAgent === meta.key;
+        const isSupport = supportingAgents.includes(meta.key);
+        const isSelected = selectedAgent === meta.key;
+        const stat = findStat(meta.key);
         return (
           <div
-            key={hud.key}
-            className={`hud-node-tag ${isPrimary || isSupport || isSelected ? "active" : ""} ${
-              escalated && hud.key === "escalation" ? "escalated" : ""
-            }`}
-            style={{
-              left: `${hud.x}px`,
-              top: `${hud.y}px`,
+            key={meta.key}
+            ref={(el) => {
+              hudRefs.current[meta.key] = el;
             }}
+            className={`hud-node-tag ${isPrimary || isSupport || isSelected ? "active" : ""} ${
+              escalated && meta.key === "escalation" ? "escalated" : ""
+            }`}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <span
@@ -537,11 +649,11 @@ export function AgentCore3D({
                   width: 7,
                   height: 7,
                   borderRadius: "50%",
-                  background: hud.color,
-                  boxShadow: `0 0 8px ${hud.color}`,
+                  background: meta.color,
+                  boxShadow: `0 0 8px ${meta.color}`,
                 }}
               />
-              <span style={{ fontWeight: 600, color: "#f8fafc" }}>{hud.label}</span>
+              <span style={{ fontWeight: 600, color: "#f8fafc" }}>{meta.label}</span>
               {isPrimary && <span className="badge badge-cyan">主路由</span>}
               {isSupport && <span className="badge badge-indigo">协同</span>}
               {stat && (

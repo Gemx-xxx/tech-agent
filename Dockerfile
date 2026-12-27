@@ -47,10 +47,12 @@ CMD ["python", "-m", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "
 # ── 阶段 4：开发镜像 ──────────────────────────────────────────────────────────
 FROM dependencies AS development
 
-COPY . .
+RUN useradd -m -u 1000 echomind
+COPY --chown=echomind:echomind . .
 
 RUN mkdir -p /app/data/eval /app/logs /app/config /app/tests && \
-    chmod -R 777 /app/data /app/logs
+    chown -R echomind:echomind /app/data /app/logs /app/config /app/tests
+USER echomind
 
 EXPOSE 8000
 

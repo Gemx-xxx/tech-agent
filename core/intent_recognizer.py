@@ -289,7 +289,7 @@ class IntentRecognizer:
         confidence_threshold: float = 0.5,
         embedding_service: Optional[EmbeddingService] = None,
     ):
-        kwargs: Dict[str, Any] = {"api_key": api_key}
+        kwargs: Dict[str, Any] = {"api_key": api_key, "timeout": 12.0}
         if base_url:
             kwargs["base_url"] = base_url
         self.client    = AsyncAnthropic(**kwargs)
@@ -298,10 +298,23 @@ class IntentRecognizer:
         self._embedding_service = embedding_service or EmbeddingService()
         self._embedding_enabled = True
 
+        # 每实例深拷贝模板，避免多实例与测试间互相污染，并加锁防异步切片错位
+        self._templates: Dict[IntentCategory, List[str]] = {
+            cat: list(tpls) for cat, tpls in _TEMPLATES.items()
+        }
+        self._max_templates_per_cat = 50
+        self._tpl_lock = asyncio.Lock()
         self._tpl_embeddings: Dict[IntentCategory, List[List[float]]] = {}
         self._cache: Dict[str, IntentResult] = {}
         self.cache_hits   = 0
         self.cache_misses = 0
+
+    async def aclose(self) -> None:
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
     # ── 公开接口 ──────────────────────────────────────────────────────────────
 
@@ -318,7 +331,17 @@ class IntentRecognizer:
         key = self._cache_key(message, history)
         if key in self._cache:
             self.cache_hits += 1
-            return self._cache[key]
+            cached = self._cache[key]
+            return IntentResult(
+                intent=cached.intent,
+                confidence=cached.confidence,
+                urgency=cached.urgency,
+                intent_group=cached.intent_group,
+                entities={k: list(v) for k, v in cached.entities.items()},
+                reasoning=cached.reasoning,
+                latency_ms=cached.latency_ms,
+                source_scores=dict(cached.source_scores),
+            )
         self.cache_misses += 1
 
         t0 = time.monotonic()
@@ -355,13 +378,18 @@ class IntentRecognizer:
         return result
 
     def learn(self, message: str, correct: IntentCategory) -> None:
-        """在线学习：将纠正样本加入模板，清除对应 Embedding 缓存。"""
-        tpls = _TEMPLATES.setdefault(correct, [])
-        if message not in tpls:
-            tpls.append(message)
+        """在线学习：将纠正样本加入实例模板（带上限控制），清除对应 Embedding 缓存。"""
+        clean_msg = self._clean_text(message).strip()
+        if not clean_msg:
+            return
+        tpls = self._templates.setdefault(correct, [])
+        if clean_msg not in tpls:
+            if len(tpls) >= self._max_templates_per_cat:
+                tpls.pop(1 if len(tpls) > 1 else 0)
+            tpls.append(clean_msg)
             self._tpl_embeddings.pop(correct, None)
             self._cache.clear()
-            logger.info(f"学习新样本 → {correct.value}: {message[:40]}")
+            logger.info(f"学习新样本 → {correct.value}: {clean_msg[:40]}")
 
     # ── 三路识别策略 ──────────────────────────────────────────────────────────
 
@@ -374,7 +402,7 @@ class IntentRecognizer:
         message = self._clean_text(message)
         examples = "\n".join(
             f'  学生消息: "{t}" → 意图: {cat.value}'
-            for cat, tpls in _TEMPLATES.items()
+            for cat, tpls in self._templates.items()
             for t in tpls[:1]
         )
         ctx = ""
@@ -406,19 +434,27 @@ class IntentRecognizer:
         prompt = self._clean_text(prompt)
 
         try:
-            resp = await self.client.messages.create(
-                model=self.model,
-                max_tokens=256,
-                temperature=0.1,
-                messages=[{"role": "user", "content": prompt}],
+            resp = await asyncio.wait_for(
+                self.client.messages.create(
+                    model=self.model,
+                    max_tokens=256,
+                    temperature=0.1,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=10.0,
             )
             raw = extract_text_content(resp.content)
             s, e = raw.find("{"), raw.rfind("}") + 1
             data = json.loads(raw[s:e])
             try:
                 data["intent"] = IntentCategory(data["intent"])
-            except ValueError:
+            except (ValueError, KeyError):
                 data["intent"] = IntentCategory.OTHER
+            try:
+                conf = float(data.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                conf = 0.0
+            data["confidence"] = max(0.0, min(1.0, conf))
             return data
         except Exception as ex:
             logger.warning(f"LLM 意图识别失败: {ex}")
@@ -505,7 +541,10 @@ class IntentRecognizer:
         scores: Dict[IntentCategory, float] = {}
         for result, w in weights:
             cat  = result.get("intent", IntentCategory.OTHER)
-            conf = result.get("confidence", 0.0)
+            try:
+                conf = max(0.0, min(1.0, float(result.get("confidence", 0.0) or 0.0)))
+            except (TypeError, ValueError):
+                conf = 0.0
             scores[cat] = scores.get(cat, 0.0) + w * conf
 
         best = max(scores, key=scores.get)  # type: ignore
@@ -549,20 +588,25 @@ class IntentRecognizer:
     # ── 辅助方法 ──────────────────────────────────────────────────────────────
 
     async def _load_template_embeddings(self) -> None:
-        missing = [cat for cat in _TEMPLATES if cat not in self._tpl_embeddings]
-        if not missing:
-            return
+        async with self._tpl_lock:
+            missing = [cat for cat in self._templates if cat not in self._tpl_embeddings]
+            if not missing:
+                return
 
-        all_texts = [t for cat in missing for t in _TEMPLATES[cat]]
-        if self._embedding_service is not None:
-            vecs = await self._embedding_service.aembed_texts(all_texts)
-        else:
-            vecs = [await self._embed_text(text) for text in all_texts]
-        idx = 0
-        for cat in missing:
-            n = len(_TEMPLATES[cat])
-            self._tpl_embeddings[cat] = vecs[idx: idx + n]
-            idx += n
+            # 在 await 前快照每个类别的模板与长度，防止并发 learn() 导致向量切片错位
+            snapshot = [(cat, list(self._templates[cat])) for cat in missing]
+            all_texts = [t for _, tpls in snapshot for t in tpls]
+            if not all_texts:
+                return
+            if self._embedding_service is not None:
+                vecs = await self._embedding_service.aembed_texts(all_texts)
+            else:
+                vecs = [await self._embed_text(text) for text in all_texts]
+            idx = 0
+            for cat, tpls in snapshot:
+                n = len(tpls)
+                self._tpl_embeddings[cat] = vecs[idx: idx + n]
+                idx += n
 
     async def _embed_text(self, text: str) -> List[float]:
         if self._embedding_service is not None:
@@ -599,7 +643,8 @@ class IntentRecognizer:
         return UrgencyLevel.LOW
 
     def _cache_key(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
-        payload = {"message": self._clean_text(message)[:200]}
+        clean_msg = self._clean_text(message).strip()
+        payload: Dict[str, Any] = {"message_sha256": hashlib.sha256(clean_msg.encode("utf-8")).hexdigest()}
         if history:
             payload["history"] = [
                 {

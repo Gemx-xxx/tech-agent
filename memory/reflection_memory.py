@@ -473,6 +473,7 @@ class ReflectionMemory:
         return results[:top_k]
 
     def list_lessons(self, agent_type: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit or 50)))
         if self._use_milvus and self._client is not None:
             try:
                 expr = (
@@ -480,38 +481,61 @@ class ReflectionMemory:
                     if agent_type
                     else 'id != ""'
                 )
-                rows = self._client.query(
-                    collection_name=self.collection_name,
-                    filter=expr,
-                    output_fields=self.OUTPUT_FIELDS,
-                )
-                items = list(rows or [])
+                try:
+                    rows = self._client.query(
+                        collection_name=self.collection_name,
+                        filter=expr,
+                        output_fields=self.OUTPUT_FIELDS,
+                        limit=safe_limit,
+                    )
+                except TypeError:
+                    rows = self._client.query(
+                        collection_name=self.collection_name,
+                        filter=expr,
+                        output_fields=self.OUTPUT_FIELDS,
+                    )
+                items = []
+                for row in list(rows or []):
+                    item = dict(row)
+                    if "id" in item and "lesson_id" not in item:
+                        item["lesson_id"] = item["id"]
+                    items.append(item)
                 items.sort(key=lambda r: int(r.get("hit_count", 1)), reverse=True)
-                return items[:limit]
+                return items[:safe_limit]
             except Exception:
                 pass
 
-        items = [
-            {k: v for k, v in row.items() if k != "dense_vector"}
-            for row in self._memory_lessons.values()
-            if not agent_type or row.get("agent_type") == agent_type
-        ]
+        items = []
+        for row in self._memory_lessons.values():
+            if not agent_type or row.get("agent_type") == agent_type:
+                item = {k: v for k, v in row.items() if k != "dense_vector"}
+                if "id" in item and "lesson_id" not in item:
+                    item["lesson_id"] = item["id"]
+                items.append(item)
         items.sort(key=lambda r: int(r.get("hit_count", 1)), reverse=True)
-        return items[:limit]
+        return items[:safe_limit]
+
+    async def list_lessons_async(self, agent_type: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self.list_lessons, agent_type, limit)
+
+    async def backend_info_async(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.backend_info)
 
 
 # ── Bad Case 采集与审核池（JSONL 持久化 + 聚类计频）───────────────────────────
 
 class BadCaseStore:
-    """Bad Case 轻量持久化存储（JSONL），支持脱敏、去重计频、状态审核与统计分析。"""
+    """Bad Case 轻量持久化存储（JSONL），支持脱敏、去重计频、线程锁原子落盘、状态审核与统计分析。"""
 
     def __init__(self, store_path: Optional[str] = None):
+        import threading
         raw_path = (
             os.getenv("BAD_CASE_STORE_PATH", "./data/eval/bad_cases.jsonl").strip()
             if store_path is None
             else str(store_path).strip()
         )
         self._path = pathlib.Path(raw_path) if raw_path else None
+        self._lock = threading.Lock()
         self._records: Dict[str, BadCaseRecord] = {}
         self._dedup_index: Dict[str, str] = {}
         self._load_existing()
@@ -541,18 +565,26 @@ class BadCaseStore:
         raw = f"{primary_agent or 'unknown'}|{failure_reason or 'unknown'}|{norm_msg}"
         return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
-    def _persist_all(self) -> None:
+    def _persist_all_locked(self) -> None:
+        """在持有 self._lock 时通过临时文件 + os.replace() 原子落盘，防并发损坏与半写截断。"""
         if self._path is None:
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             lines = [
                 json.dumps(asdict(rec), ensure_ascii=False)
-                for rec in self._records.values()
+                for rec in list(self._records.values())
             ]
-            self._path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            payload = "\n".join(lines) + ("\n" if lines else "")
+            tmp_path = self._path.with_name(f".{self._path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self._path)
         except Exception as ex:
             logger.warning("持久化 Bad Case 失败: %s", ex)
+
+    def _persist_all(self) -> None:
+        with self._lock:
+            self._persist_all_locked()
 
     def record_case(
         self,
@@ -582,52 +614,54 @@ class BadCaseStore:
         clean_lesson = redact_pii(lesson)[:600]
         dedup_k = self._dedup_key(primary_agent, failure_reason, clean_msg)
 
-        existing_id = self._dedup_index.get(dedup_k)
-        if existing_id and existing_id in self._records:
-            existing = self._records[existing_id]
-            existing.frequency += 1
-            existing.timestamp = datetime.now().isoformat()
-            if priority == "P0":
-                existing.priority = "P0"
-            if clean_final:
-                existing.final_response = clean_final
-            if clean_lesson and not existing.lesson:
-                existing.lesson = clean_lesson
-            self._persist_all()
-            return existing
+        with self._lock:
+            existing_id = self._dedup_index.get(dedup_k)
+            if existing_id and existing_id in self._records:
+                existing = self._records[existing_id]
+                existing.frequency += 1
+                existing.timestamp = datetime.now().isoformat()
+                if priority == "P0":
+                    existing.priority = "P0"
+                if clean_final:
+                    existing.final_response = clean_final
+                if clean_lesson and not existing.lesson:
+                    existing.lesson = clean_lesson
+                self._persist_all_locked()
+                return existing
 
-        case_id = f"bc_{uuid.uuid4().hex[:10]}"
-        rec = BadCaseRecord(
-            case_id=case_id,
-            timestamp=datetime.now().isoformat(),
-            priority=priority if priority in ("P0", "P1", "P2") else "P1",
-            trigger_source=trigger_source,
-            failure_reason=failure_reason or "unknown",
-            user_id_hash=self._hash_user_id(user_id),
-            conv_id=conv_id,
-            request_id=request_id,
-            message=clean_msg,
-            intent=intent,
-            primary_agent=primary_agent,
-            supporting_agents=list(supporting_agents or []),
-            first_draft_response=clean_draft,
-            final_response=clean_final,
-            fix_instruction=clean_fix,
-            lesson=clean_lesson,
-            graph_trace=list(graph_trace or []),
-            tools_used=list(tools_used or []),
-            expected_intent=expected_intent,
-        )
-        self._records[case_id] = rec
-        self._dedup_index[dedup_k] = case_id
-        self._persist_all()
-        return rec
+            case_id = f"bc_{uuid.uuid4().hex[:10]}"
+            rec = BadCaseRecord(
+                case_id=case_id,
+                timestamp=datetime.now().isoformat(),
+                priority=priority if priority in ("P0", "P1", "P2") else "P1",
+                trigger_source=trigger_source,
+                failure_reason=failure_reason or "unknown",
+                user_id_hash=self._hash_user_id(user_id),
+                conv_id=conv_id,
+                request_id=request_id,
+                message=clean_msg,
+                intent=intent,
+                primary_agent=primary_agent,
+                supporting_agents=list(supporting_agents or []),
+                first_draft_response=clean_draft,
+                final_response=clean_final,
+                fix_instruction=clean_fix,
+                lesson=clean_lesson,
+                graph_trace=list(graph_trace or []),
+                tools_used=list(tools_used or []),
+                expected_intent=expected_intent,
+            )
+            self._records[case_id] = rec
+            self._dedup_index[dedup_k] = case_id
+            self._persist_all_locked()
+            return rec
 
     async def record_case_async(self, **kwargs: Any) -> BadCaseRecord:
         return await asyncio.to_thread(self.record_case, **kwargs)
 
     def get_case(self, case_id: str) -> Optional[BadCaseRecord]:
-        return self._records.get(case_id)
+        with self._lock:
+            return self._records.get(case_id)
 
     def verify_case(
         self,
@@ -638,19 +672,23 @@ class BadCaseStore:
         lesson: Optional[str] = None,
         reviewer_note: str = "",
     ) -> Optional[BadCaseRecord]:
-        rec = self._records.get(case_id)
-        if rec is None:
-            return None
-        if status in ("pending", "verified", "fixed", "dismissed"):
-            rec.status = status
-        if expected_intent:
-            rec.expected_intent = expected_intent
-        if lesson is not None and lesson.strip():
-            rec.lesson = redact_pii(lesson).strip()[:600]
-        if reviewer_note:
-            rec.reviewer_note = redact_pii(reviewer_note).strip()[:300]
-        self._persist_all()
-        return rec
+        with self._lock:
+            rec = self._records.get(case_id)
+            if rec is None:
+                return None
+            if status in ("pending", "verified", "fixed", "dismissed"):
+                rec.status = status
+            if expected_intent:
+                rec.expected_intent = expected_intent
+            if lesson is not None and lesson.strip():
+                rec.lesson = redact_pii(lesson).strip()[:600]
+            if reviewer_note:
+                rec.reviewer_note = redact_pii(reviewer_note).strip()[:300]
+            self._persist_all_locked()
+            return rec
+
+    async def verify_case_async(self, case_id: str, **kwargs: Any) -> Optional[BadCaseRecord]:
+        return await asyncio.to_thread(self.verify_case, case_id, **kwargs)
 
     def list_cases(
         self,
@@ -660,7 +698,8 @@ class BadCaseStore:
         failure_reason: Optional[str] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        items = list(self._records.values())
+        with self._lock:
+            items = list(self._records.values())
         if priority:
             items = [r for r in items if r.priority == priority]
         if status:
@@ -668,20 +707,23 @@ class BadCaseStore:
         if failure_reason:
             items = [r for r in items if r.failure_reason == failure_reason]
         items.sort(key=lambda r: (r.priority, -r.frequency, r.timestamp))
-        return [asdict(r) for r in items[: max(1, limit)]]
+        return [asdict(r) for r in items[: max(1, min(200, int(limit or 50)))]]
 
     def stats(self) -> Dict[str, Any]:
         by_priority: Dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
         by_reason: Dict[str, int] = {}
         by_status: Dict[str, int] = {}
         total_occurrences = 0
-        for r in self._records.values():
+        with self._lock:
+            records = list(self._records.values())
+        for r in records:
             by_priority[r.priority] = by_priority.get(r.priority, 0) + 1
             by_reason[r.failure_reason] = by_reason.get(r.failure_reason, 0) + r.frequency
             by_status[r.status] = by_status.get(r.status, 0) + 1
             total_occurrences += r.frequency
         return {
-            "unique_cases": len(self._records),
+            "total": len(records),
+            "unique_cases": len(records),
             "total_occurrences": total_occurrences,
             "by_priority": by_priority,
             "by_reason": by_reason,

@@ -66,12 +66,18 @@ class FakeMilvusClient:
             store[row["id"]] = dict(row)
         return {"upsert_count": len(data)}
 
-    def query(self, collection_name: str, filter: str = "", output_fields: Optional[List[str]] = None):
+    def query(
+        self,
+        collection_name: str,
+        filter: str = "",
+        output_fields: Optional[List[str]] = None,
+        limit: Optional[int] = None,
+    ):
         rows = list(self.rows.get(collection_name, {}).values())
         filtered = [r for r in rows if self._matches_filter(r, filter)]
         if output_fields == ["count(*)"]:
             return [{"count(*)": len(filtered)}]
-        return filtered
+        return filtered[:limit] if limit is not None else filtered
 
     def hybrid_search(
         self,
@@ -133,12 +139,20 @@ class FakeMilvusClient:
             if " == " in clause:
                 field, raw_val = clause.split(" == ", 1)
                 val = raw_val.strip().strip('"').replace('\\"', '"').replace("\\\\", "\\")
-                if str(row.get(field.strip(), "")) != val:
+                row_val = row.get(field.strip(), "")
+                if isinstance(row_val, bool):
+                    if str(row_val).lower() != val.lower():
+                        return False
+                elif str(row_val) != val:
                     return False
             elif " != " in clause:
                 field, raw_val = clause.split(" != ", 1)
                 val = raw_val.strip().strip('"').replace('\\"', '"').replace("\\\\", "\\")
-                if str(row.get(field.strip(), "")) == val:
+                row_val = row.get(field.strip(), "")
+                if isinstance(row_val, bool):
+                    if str(row_val).lower() == val.lower():
+                        return False
+                elif str(row_val) == val:
                     return False
         return True
 

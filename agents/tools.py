@@ -176,13 +176,14 @@ def lookup_concept_card(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
     subject = str(args.get("subject", "")).strip()
     lowered = concept.lower()
 
-    for key, card in _CONCEPT_CARDS.items():
-        if key in lowered or lowered in key:
-            return {
-                "found": True,
-                "concept": key,
-                **card,
-            }
+    if lowered:
+        for key, card in _CONCEPT_CARDS.items():
+            if key in lowered or lowered in key:
+                return {
+                    "found": True,
+                    "concept": key,
+                    **card,
+                }
 
     return {
         "found": False,
@@ -408,11 +409,12 @@ def query_exam_blueprint(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
     }
     normalized = aliases.get(lowered, exam_type)
 
-    for key, bp in _EXAM_BLUEPRINTS.items():
-        if key.lower() == normalized.lower() or key.lower() in lowered or lowered in key.lower():
-            return {
-                "found": True,
-                **bp,
+    if lowered:
+        for key, bp in _EXAM_BLUEPRINTS.items():
+            if key.lower() == normalized.lower() or key.lower() in lowered or lowered in key.lower():
+                return {
+                    "found": True,
+                    **bp,
                 "official_notice": "具体年度考纲细节与报名时间请以教育部教育考试院/招生单位最新官方公告为准。",
             }
 
@@ -619,7 +621,7 @@ def build_shared_rag_tools(tool_manager: Any) -> Dict[str, AgentToolSpec]:
 
     async def search_knowledge_base(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
         query = str(args.get("query") or req.message or "").strip()
-        top_k = int(args.get("top_k", 5) or 5)
+        top_k = max(1, min(20, int(args.get("top_k", 5) or 5)))
         layer = args.get("layer")
         subject = args.get("subject")
         if not query:

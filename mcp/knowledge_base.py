@@ -51,8 +51,9 @@ VALID_LAYERS = ("textbook", "homework_bank", "exam_guide", "course_catalog")
 
 
 def escape_milvus_str(value: str) -> str:
-    """转义 Milvus 标量过滤表达式中的引号和反斜杠，防止过滤表达式注入。"""
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+    """转义 Milvus 标量过滤表达式中的引号、反斜杠与控制字符，防止过滤表达式注入或解析报错。"""
+    cleaned = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
 class KnowledgeBase:
@@ -313,12 +314,9 @@ class KnowledgeBase:
             rows.append(row)
 
         if self._use_milvus and self._client is not None:
-            # 注意：sparse_vector 由 Milvus BM25 Function 自动从 content 计算，无需传入
+            # 注意：sparse_vector 由 Milvus BM25 Function 自动从 content 计算，无需传入；
+            # 避免热路径频繁调用 flush() 引发 Milvus 段碎片与写入阻塞
             self._client.upsert(collection_name=self.collection_name, data=rows)
-            try:
-                self._client.flush(self.collection_name)
-            except Exception:
-                pass
             logger.info("Milvus 知识库 [%s] 写入 %d 个文档片段", self.collection_name, len(rows))
         else:
             for row in rows:
@@ -429,7 +427,13 @@ class KnowledgeBase:
                     limit=top_k,
                     output_fields=self.OUTPUT_FIELDS,
                 )
-                return self._format_milvus_hits(raw, recall_paths=["milvus_dense", "milvus_bm25"])
+                return self._format_milvus_hits(
+                    raw,
+                    recall_paths=["milvus_dense", "milvus_bm25"],
+                    is_rrf=True,
+                    rrf_k=60,
+                    num_legs=2,
+                )
             except Exception as ex:
                 logger.warning("Milvus hybrid_search 失败，回退至单路稠密向量检索: %s", ex)
 
@@ -445,13 +449,21 @@ class KnowledgeBase:
             search_kwargs["filter"] = filter_expr
 
         raw = self._client.search(**search_kwargs)
-        return self._format_milvus_hits(raw, recall_paths=["milvus_dense"])
+        return self._format_milvus_hits(raw, recall_paths=["milvus_dense"], is_rrf=False)
 
     @staticmethod
-    def _format_milvus_hits(raw_results: Any, recall_paths: List[str]) -> List[Dict[str, Any]]:
+    def _format_milvus_hits(
+        raw_results: Any,
+        recall_paths: List[str],
+        *,
+        is_rrf: bool = False,
+        rrf_k: int = 60,
+        num_legs: int = 2,
+    ) -> List[Dict[str, Any]]:
         if not raw_results:
             return []
         first_batch = raw_results[0] if isinstance(raw_results, list) and raw_results else []
+        max_rrf = (num_legs / float(rrf_k + 1)) if is_rrf and num_legs > 0 else 1.0
         formatted: List[Dict[str, Any]] = []
         for hit in first_batch:
             if not isinstance(hit, dict):
@@ -459,19 +471,33 @@ class KnowledgeBase:
             entity = hit.get("entity") if isinstance(hit.get("entity"), dict) else hit
             score_raw = hit.get("distance", hit.get("score", 0.0))
             try:
-                score = round(float(score_raw), 4)
+                raw_val = float(score_raw)
             except (TypeError, ValueError):
-                score = 0.0
-            formatted.append({
+                raw_val = 0.0
+
+            if is_rrf:
+                # 将 Milvus RRFRanker(k=60) 原始分数（两路理论上限 ~0.0328）归一化到 [0, 1]，
+                # 同时保留 rrf_score 原值，防止下游 quality_gate(<0.45) 100% 误判 rag_miss
+                score = round(min(1.0, max(0.0, raw_val / max_rrf)), 4) if raw_val > 0 else 0.0
+                rrf_score: Optional[float] = round(raw_val, 6)
+            else:
+                score = round(min(1.0, max(0.0, raw_val)), 4)
+                rrf_score = None
+
+            item: Dict[str, Any] = {
                 "id": entity.get("id", hit.get("id", "")),
                 "title": entity.get("title", ""),
                 "content": entity.get("content", ""),
                 "layer": entity.get("layer", "textbook"),
                 "subject": entity.get("subject", "通用"),
                 "score": score,
+                "score_type": "rrf_normalized" if is_rrf else "cosine",
                 "chunk": entity.get("chunk_index", 0),
                 "recall_paths": list(recall_paths),
-            })
+            }
+            if rrf_score is not None:
+                item["rrf_score"] = rrf_score
+            formatted.append(item)
         return formatted
 
     @staticmethod

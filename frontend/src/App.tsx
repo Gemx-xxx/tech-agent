@@ -30,19 +30,23 @@ export function App() {
   const [agentStats, setAgentStats] = useState<Record<string, AgentStat>>({});
   const [demoTraces, setDemoTraces] = useState<ToolTraceRecord[]>([]);
 
-  const checkHealth = async (targetBase: string) => {
+  const checkHealth = async (targetBase: string, signal?: AbortSignal) => {
     setBackendStatus("checking");
     try {
-      const res = await echoMindApi.health(targetBase);
+      const res = await echoMindApi.health(targetBase, signal);
+      if (signal?.aborted) return;
       setBackendStatus(res.status === "ok" ? "online" : "offline");
       setAgentStats(res.agents || {});
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setBackendStatus("offline");
     }
   };
 
   useEffect(() => {
-    checkHealth(apiBase);
+    const controller = new AbortController();
+    checkHealth(apiBase, controller.signal);
+    return () => controller.abort();
   }, [apiBase]);
 
   const effectiveAgents = demoMode ? MOCK_HEALTH.agents : agentStats;
@@ -71,7 +75,7 @@ export function App() {
                 }}
               >
                 <span>
-                  知路 ZhiLu <span style={{ color: "#38bdf8" }}>v3.0</span>
+                  知路 ZhiLu <span style={{ color: "#38bdf8" }}>v3.1</span>
                 </span>
                 <span className="badge badge-cyan font-mono" style={{ fontSize: 10 }}>
                   LangGraph + Milvus 2.5
@@ -87,6 +91,7 @@ export function App() {
             <button
               type="button"
               className={`nav-tab ${activeTab === "chat" ? "active" : ""}`}
+              aria-current={activeTab === "chat" ? "page" : undefined}
               onClick={() => setActiveTab("chat")}
             >
               <MessageSquareCode size={15} />
@@ -95,6 +100,7 @@ export function App() {
             <button
               type="button"
               className={`nav-tab ${activeTab === "knowledge" ? "active" : ""}`}
+              aria-current={activeTab === "knowledge" ? "page" : undefined}
               onClick={() => setActiveTab("knowledge")}
             >
               <Database size={15} />
@@ -103,6 +109,7 @@ export function App() {
             <button
               type="button"
               className={`nav-tab ${activeTab === "governance" ? "active" : ""}`}
+              aria-current={activeTab === "governance" ? "page" : undefined}
               onClick={() => setActiveTab("governance")}
             >
               <GitBranch size={15} />
@@ -111,6 +118,7 @@ export function App() {
             <button
               type="button"
               className={`nav-tab ${activeTab === "monitor" ? "active" : ""}`}
+              aria-current={activeTab === "monitor" ? "page" : undefined}
               onClick={() => setActiveTab("monitor")}
             >
               <Activity size={15} />
@@ -119,6 +127,7 @@ export function App() {
             <button
               type="button"
               className={`nav-tab ${activeTab === "skills" ? "active" : ""}`}
+              aria-current={activeTab === "skills" ? "page" : undefined}
               onClick={() => setActiveTab("skills")}
             >
               <Award size={15} />
@@ -166,8 +175,13 @@ export function App() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                saveApiBase(apiInput);
-                setApiBase(apiInput.trim() || "/api");
+                const safeBase = saveApiBase(apiInput);
+                setApiInput(safeBase);
+                if (safeBase === apiBase) {
+                  checkHealth(safeBase);
+                } else {
+                  setApiBase(safeBase);
+                }
               }}
               style={{ display: "flex", alignItems: "center", gap: 6 }}
             >
@@ -177,7 +191,8 @@ export function App() {
                 value={apiInput}
                 onChange={(e) => setApiInput(e.target.value)}
                 placeholder="/api 或 http://localhost:8000"
-                title="后端 API 地址（默认 /api 由 Vite 代理到 127.0.0.1:8000）"
+                aria-label="后端 API 地址"
+                title="后端 API 地址（仅允许相对路径 /api、同源或本机地址）"
               />
               <button
                 type="submit"

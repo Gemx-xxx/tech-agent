@@ -330,8 +330,12 @@ class MemoryManager:
         self._use_milvus = False
         self._has_lifecycle_fields = True
         self._memory_episodic: List[Dict[str, Any]] = []
-        self._memory_profiles: Dict[str, Dict[str, Any]] = {}
-        self._profile_locks: Dict[str, asyncio.Lock] = {}
+        from collections import OrderedDict
+        import weakref
+        self._memory_profiles: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._max_memory_profiles = 512
+        self._profile_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+        self._compress_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
         self._last_conflict_stats: Dict[str, int] = {"ADD": 0, "UPDATE": 0, "DELETE": 0, "NOOP": 0}
 
         if milvus_client is not None:
@@ -433,10 +437,17 @@ class MemoryManager:
 
     # ── 写入与用户画像冲突消解 ────────────────────────────────────────────────
 
+    def _get_weak_lock(self, table: Any, key: str) -> asyncio.Lock:
+        lock = table.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            table[key] = lock
+        return lock
+
     @asynccontextmanager
     async def _acquire_profile_lock(self, user_id: str) -> AsyncIterator[None]:
-        """用户级并发锁：进程内 asyncio.Lock + 可选 Redis 分布式锁（跨 Worker 安全）。"""
-        local_lock = self._profile_locks.setdefault(user_id, asyncio.Lock())
+        """用户级并发锁：进程内 asyncio.Lock（弱引用防泄漏）+ 可选 Redis 分布式锁（争用超时不放行无锁写）。"""
+        local_lock = self._get_weak_lock(self._profile_locks, user_id)
         async with local_lock:
             dist_lock = None
             acquired_dist = False
@@ -446,9 +457,12 @@ class MemoryManager:
                     dist_lock = lock_fn(f"lock:profile:{user_id}", timeout=15, blocking_timeout=5)
                     acquired_dist = bool(await dist_lock.acquire(blocking=True))
                 except Exception as ex:
-                    logger.debug("Redis 分布式画像锁跳过，回退进程锁: %s", ex)
+                    logger.debug("Redis 分布式画像锁连接不可用，回退进程锁: %s", ex)
                     dist_lock = None
                     acquired_dist = False
+                else:
+                    if not acquired_dist:
+                        raise TimeoutError(f"获取用户画像分布式锁超时: {user_id}")
             try:
                 yield
             finally:
@@ -496,16 +510,17 @@ class MemoryManager:
         user_id = self._safe_text(user_id)
         conv_id = self._safe_text(conv_id)
 
-        async with self._acquire_profile_lock(user_id):
-            messages = await self._get_working_memory(user_id, conv_id)
-            if not messages:
-                return
+        try:
+            async with self._acquire_profile_lock(user_id):
+                messages = await self._get_working_memory(user_id, conv_id)
+                if not messages:
+                    return
 
-            current_profile = await self._get_profile(user_id)
+                current_profile = await self._get_profile(user_id)
 
-            text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in messages[-10:]))
-            profile_ctx = json.dumps(current_profile, ensure_ascii=False) if current_profile else "{}"
-            prompt = f"""你是知路教育平台的学情画像增量提取器。请阅读以下辅导对话和已有学情画像，仅输出本轮对话新发现或发生变更的画像增量 JSON（未提及或未变化的单值字段留空字符串 ""，列表留空 []）。
+                text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in messages[-10:]))
+                profile_ctx = json.dumps(current_profile, ensure_ascii=False) if current_profile else "{}"
+                prompt = f"""你是知路教育平台的学情画像增量提取器。请阅读以下辅导对话和已有学情画像，仅输出本轮对话新发现或发生变更的画像增量 JSON（未提及或未变化的单值字段留空字符串 ""，列表留空 []）。
 
 冲突与状态迁移规则（必须遵守）：
 1. 若学生修改了年级（grade_level）、目标考试（target_exam）或可用时间（available_time），输出最新值以覆盖旧值；
@@ -529,28 +544,33 @@ class MemoryManager:
   "available_time": "",
   "learning_preferences": []
 }}"""
-            prompt = self._safe_text(prompt)
+                prompt = self._safe_text(prompt)
 
-            try:
-                resp = await self._client.messages.create(
-                    model=self._model, max_tokens=512, temperature=0.0,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                raw = extract_text_content(resp.content)
-                delta_dict = self._parse_json_object(raw)
-                if delta_dict is None:
-                    return
+                try:
+                    resp = await asyncio.wait_for(
+                        self._client.messages.create(
+                            model=self._model, max_tokens=512, temperature=0.0,
+                            messages=[{"role": "user", "content": prompt}],
+                        ),
+                        timeout=15.0,
+                    )
+                    raw = extract_text_content(resp.content)
+                    delta_dict = self._parse_json_object(raw)
+                    if delta_dict is None:
+                        return
 
-                merged_profile = merge_student_profile(
-                    current_profile,
-                    delta_dict,
-                    conv_id=conv_id,
-                    updated_at=datetime.now().isoformat(),
-                )
-                await self._save_profile(user_id, merged_profile)
-                logger.info("学生学情画像已安全合并更新: %s", user_id)
-            except Exception as ex:
-                logger.warning("更新学生学情画像失败: %s", ex)
+                    merged_profile = merge_student_profile(
+                        current_profile,
+                        delta_dict,
+                        conv_id=conv_id,
+                        updated_at=datetime.now().isoformat(),
+                    )
+                    await self._save_profile(user_id, merged_profile)
+                    logger.info("学生学情画像已安全合并更新: %s", user_id)
+                except Exception as ex:
+                    logger.warning("更新学生学情画像失败: %s", ex)
+        except TimeoutError as lock_ex:
+            logger.warning("跳过并发争用的学情画像更新: %s", lock_ex)
 
     # ── 读取 ──────────────────────────────────────────────────────────────────
 
@@ -578,24 +598,41 @@ class MemoryManager:
 
     # ── 压缩与原子事实抽取（防止 context 爆炸 + 冲突消解入口）─────────────────
 
+    # 原子裁剪尾部已压缩消息的 Redis Lua 脚本：保留头部新写入 + 最近 5 条消息，绝不丢失压缩期间并发入队消息
+    _ATOMIC_TRIM_TAIL_LUA = """
+    local n = redis.call('LLEN', KEYS[1])
+    local drop = tonumber(ARGV[1])
+    local keep_end = n - drop - 1
+    if keep_end >= 0 then
+        redis.call('LTRIM', KEYS[1], 0, keep_end)
+    else
+        redis.call('DEL', KEYS[1])
+    end
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+    return keep_end + 1
+    """
+
     async def _compress(self, user_id: str, conv_id: str) -> None:
         """
-        工作记忆压缩：
+        工作记忆压缩（会话级锁 + 原子 LTRIM 防丢并发消息）：
           1. 一次 LLM 调用同时生成「会话滚动摘要 summary」和「独立原子事实列表 atomic_facts」
           2. 滚动摘要合并存 Redis（维持当前会话连贯性）
           3. 原子事实走「向量查 Top-3 旧记忆 → 批量 LLM 裁决（ADD/UPDATE/DELETE/NOOP）→ 软失效落库」写入 Milvus
-          4. 工作记忆只保留最近 5 条
+          4. 仅原子截断尾部已压缩的 len(to_compress) 条，完整保留压缩期间新写入消息与最近 5 条
         """
-        messages = await self._get_working_memory(user_id, conv_id)
-        if len(messages) < self.COMPRESS_AT:
-            return
+        compress_lock = self._get_weak_lock(self._compress_locks, f"{user_id}:{conv_id}")
+        async with compress_lock:
+            messages = await self._get_working_memory(user_id, conv_id)
+            if len(messages) < self.COMPRESS_AT:
+                return
 
-        to_compress = messages[:-5]
-        keep        = messages[-5:]
+            to_compress = messages[:-5]
+            keep        = messages[-5:]
+            drop_count  = len(to_compress)
 
-        text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in to_compress))
-        prompt = self._safe_text(
-            f"""你是知路教育辅导平台的记忆提炼器。请阅读以下教育辅导对话，严格返回 JSON，不要输出其他文字：
+            text = self._safe_text("\n".join(f"{m.role.value}: {m.content}" for m in to_compress))
+            prompt = self._safe_text(
+                f"""你是知路教育辅导平台的记忆提炼器。请阅读以下教育辅导对话，严格返回 JSON，不要输出其他文字：
 {{
   "summary": "用 2-3 句话总结本段对话的核心学情（包含学科、提问主题、错题卡点及当前进度结论）",
   "atomic_facts": [
@@ -611,48 +648,83 @@ atomic_facts 抽取规则：
 
 对话内容：
 {text}"""
-        )
-        atomic_facts: List[str] = []
-        try:
-            resp = await self._client.messages.create(
-                model=self._model, max_tokens=512, temperature=0.0,
-                messages=[{"role": "user", "content": prompt}],
             )
-            raw = self._safe_text(extract_text_content(resp.content)).strip()
-            summary, atomic_facts = self._parse_compress_payload(raw, fallback_count=len(to_compress))
-        except Exception:
-            summary = f"对话包含 {len(to_compress)} 条消息（摘要生成失败）"
-            atomic_facts = []
+            atomic_facts: List[str] = []
+            try:
+                resp = await asyncio.wait_for(
+                    self._client.messages.create(
+                        model=self._model, max_tokens=512, temperature=0.0,
+                        messages=[{"role": "user", "content": prompt}],
+                    ),
+                    timeout=15.0,
+                )
+                raw = self._safe_text(extract_text_content(resp.content)).strip()
+                summary, atomic_facts = self._parse_compress_payload(raw, fallback_count=drop_count)
+            except Exception:
+                summary = f"对话包含 {drop_count} 条消息（摘要生成失败）"
+                atomic_facts = []
 
-        skey = self._summary_key(user_id, conv_id)
-        old_summary = await self._redis.get(skey) or ""
-        new_summary = await self._merge_summary(old_summary, summary)
-        await self._redis.setex(skey, 86400, new_summary)
+            skey = self._summary_key(user_id, conv_id)
+            old_summary = await self._redis.get(skey) or ""
+            new_summary = await self._merge_summary(old_summary, summary)
+            await self._redis.setex(skey, 86400, new_summary)
 
-        await self._store_episodic(
-            user_id,
-            conv_id,
-            text,
-            summary,
-            atomic_facts=atomic_facts if atomic_facts else None,
-        )
+            await self._store_episodic(
+                user_id,
+                conv_id,
+                text,
+                summary,
+                atomic_facts=atomic_facts if atomic_facts else None,
+            )
 
-        key = self._wm_key(user_id, conv_id)
+            key = self._wm_key(user_id, conv_id)
+            await self._atomic_trim_compressed_tail(key, drop_count=drop_count, keep_fallback=keep)
+            logger.info(
+                "工作记忆压缩完成: %s/%s，摘要 %d 字，原子事实 %d 条，冲突裁决=%s",
+                user_id,
+                conv_id,
+                len(summary),
+                len(atomic_facts),
+                self._last_conflict_stats,
+            )
+
+    async def _atomic_trim_compressed_tail(
+        self,
+        key: str,
+        *,
+        drop_count: int,
+        keep_fallback: List[Message],
+    ) -> None:
+        """优先用 Redis Lua 原子 LTRIM 截断已压缩尾部；对不支持 eval 的 FakeRedis 优雅降级。"""
+        eval_fn = getattr(self._redis, "eval", None)
+        if callable(eval_fn):
+            try:
+                await eval_fn(self._ATOMIC_TRIM_TAIL_LUA, 1, key, drop_count, 86400)
+                return
+            except Exception as ex:
+                logger.debug("Redis Lua LTRIM 不可用，降级为 LTRIM/重写: %s", ex)
+
+        ltrim_fn = getattr(self._redis, "ltrim", None)
+        if callable(ltrim_fn):
+            cur_len = await self._redis.llen(key)
+            keep_end = max(0, cur_len - drop_count - 1)
+            await ltrim_fn(key, 0, keep_end)
+            await self._redis.expire(key, 86400)
+            return
+
+        # 仅面向极简测试 FakeRedis 的最终保底：保留并发新增的头部消息 + keep_fallback
+        cur_raws = await self._redis.lrange(key, 0, max(0, (await self._redis.llen(key)) - drop_count - 1))
         await self._redis.delete(key)
-        for m in reversed(keep):
-            await self._redis.lpush(key, json.dumps({
-                "role": m.role.value, "content": m.content,
-                "ts": m.timestamp.isoformat(), "metadata": m.metadata,
-            }))
+        if cur_raws:
+            for raw_item in reversed(cur_raws):
+                await self._redis.lpush(key, raw_item)
+        else:
+            for m in reversed(keep_fallback):
+                await self._redis.lpush(key, json.dumps({
+                    "role": m.role.value, "content": m.content,
+                    "ts": m.timestamp.isoformat(), "metadata": m.metadata,
+                }))
         await self._redis.expire(key, 86400)
-        logger.info(
-            "工作记忆压缩完成: %s/%s，摘要 %d 字，原子事实 %d 条，冲突裁决=%s",
-            user_id,
-            conv_id,
-            len(summary),
-            len(atomic_facts),
-            self._last_conflict_stats,
-        )
 
     # ── 内部辅助：情景记忆检索与冲突消解管道 ──────────────────────────────────
 
@@ -723,18 +795,20 @@ atomic_facts 抽取规则：
         """检索情景记忆完整记录（包含 score 与生命周期字段），供检索与冲突消解共用。"""
         safe_uid = escape_milvus_str(self._safe_text(user_id))
         if self._use_milvus and self._milvus is not None:
+            clauses = [f'user_id == "{safe_uid}"']
             if conv_id:
                 safe_cid = escape_milvus_str(self._safe_text(conv_id))
-                filter_expr = f'user_id == "{safe_uid}" and conv_id == "{safe_cid}"'
-            else:
-                filter_expr = f'user_id == "{safe_uid}"'
+                clauses.append(f'conv_id == "{safe_cid}"')
+            if active_only and self._has_lifecycle_fields:
+                # 将 is_active == true 直接下推至 Milvus 标量过滤，防止历史失效记忆挤占 Top-K 召回名额
+                clauses.append("is_active == true")
+            filter_expr = " and ".join(clauses)
 
             out_fields = ["id", "user_id", "conv_id", "summary", "full_text", "ts", "embedding"]
             if self._has_lifecycle_fields:
                 out_fields.extend(["is_active", "valid_to"])
 
-            # 多召回部分候选以扣除已软失效记录，确保活跃结果数量充足且兼容 FakeMilvusClient 与旧表
-            fetch_limit = max(limit * 3, 12) if active_only else limit
+            fetch_limit = limit if (active_only and self._has_lifecycle_fields) else (max(limit * 3, 12) if active_only else limit)
             raw = await asyncio.to_thread(
                 self._milvus.search,
                 collection_name=self.episodic_collection,
@@ -1079,12 +1153,26 @@ atomic_facts 抽取规则：
             out_fields = ["id", "user_id", "conv_id", "summary", "ts"]
             if self._has_lifecycle_fields:
                 out_fields.extend(["is_active", "valid_to"])
-            rows = await asyncio.to_thread(
-                self._milvus.query,
-                collection_name=self.episodic_collection,
-                filter=f'user_id == "{safe_uid}"',
-                output_fields=out_fields,
-            )
+            q_filter = f'user_id == "{safe_uid}"'
+            if not include_inactive and self._has_lifecycle_fields:
+                q_filter += " and is_active == true"
+
+            def _do_query():
+                try:
+                    return self._milvus.query(
+                        collection_name=self.episodic_collection,
+                        filter=q_filter,
+                        output_fields=out_fields,
+                        limit=max(1, min(200, int(limit or 50))),
+                    )
+                except TypeError:
+                    return self._milvus.query(
+                        collection_name=self.episodic_collection,
+                        filter=q_filter,
+                        output_fields=out_fields,
+                    )
+
+            rows = await asyncio.to_thread(_do_query)
             results = []
             for row in rows or []:
                 if not isinstance(row, dict):
@@ -1121,11 +1209,16 @@ atomic_facts 抽取规则：
 
     async def _save_profile(self, user_id: str, profile_data: Dict[str, Any]) -> None:
         payload = self._safe_text(json.dumps(profile_data, ensure_ascii=False))
-        self._memory_profiles[user_id] = dict(profile_data)
         try:
             await self._redis.set(self._profile_key(user_id), payload)
+            # Redis 写入成功时不再无界镜像到进程内存，避免多用户长期运行 OOM
+            self._memory_profiles.pop(user_id, None)
         except Exception as ex:
-            logger.warning("写入 Redis 学情画像失败（已保底写入内存）: %s", ex)
+            logger.warning("写入 Redis 学情画像失败（已保底写入有界内存缓存）: %s", ex)
+            self._memory_profiles[user_id] = dict(profile_data)
+            self._memory_profiles.move_to_end(user_id)
+            while len(self._memory_profiles) > self._max_memory_profiles:
+                self._memory_profiles.popitem(last=False)
 
     async def _get_profile(self, user_id: str) -> Dict[str, Any]:
         """获取学生学情画像（优先 Redis 持久化 KV）。"""

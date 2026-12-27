@@ -156,7 +156,9 @@ export interface BadCaseRecord {
 }
 
 export interface BadCaseStats {
-  total: number;
+  total?: number;
+  unique_cases?: number;
+  total_occurrences?: number;
   by_priority?: Record<string, number>;
   by_status?: Record<string, number>;
   by_reason?: Record<string, number>;
@@ -183,11 +185,13 @@ export interface BadCaseVerifyResponse {
   status: string;
   learned_intent: boolean;
   promoted_lesson_id: string | null;
-  record: BadCaseRecord;
+  lesson?: string;
+  record?: BadCaseRecord;
 }
 
 export interface ReflectionLessonItem {
-  lesson_id: string;
+  id?: string;
+  lesson_id?: string;
   agent_type: string;
   subject: string;
   query_pattern: string;

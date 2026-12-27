@@ -11,11 +11,13 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import logging
 import math
 import os
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -70,10 +72,37 @@ class EmbeddingService:
             timeout_s if timeout_s is not None else _env_float("EMBEDDING_TIMEOUT_S", 15.0)
         )
         self._max_cache_size = max(64, int(max_cache_size))
-        self._cache: Dict[str, List[float]] = {}
+        self._cache: OrderedDict[str, List[float]] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._http_limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+        self._sync_client: Optional[httpx.Client] = None
+        self._async_client: Optional[httpx.AsyncClient] = None
         self.remote_calls = 0
         self.fallback_calls = 0
         self.cache_hits = 0
+
+    def _get_sync_client(self) -> httpx.Client:
+        with self._cache_lock:
+            if self._sync_client is None or self._sync_client.is_closed:
+                self._sync_client = httpx.Client(timeout=self.timeout_s, limits=self._http_limits)
+            return self._sync_client
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        if self._async_client is None or self._async_client.is_closed:
+            self._async_client = httpx.AsyncClient(timeout=self.timeout_s, limits=self._http_limits)
+        return self._async_client
+
+    def close(self) -> None:
+        with self._cache_lock:
+            if self._sync_client is not None and not self._sync_client.is_closed:
+                self._sync_client.close()
+                self._sync_client = None
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._async_client is not None and not self._async_client.is_closed:
+            await self._async_client.aclose()
+            self._async_client = None
 
     @property
     def remote_enabled(self) -> bool:
@@ -106,20 +135,25 @@ class EmbeddingService:
         missing_indices: List[int] = []
         missing_texts: List[str] = []
 
-        for idx, item in enumerate(cleaned):
-            key = self._cache_key(item)
-            cached = self._cache.get(key)
-            if cached is not None:
-                self.cache_hits += 1
-                results[idx] = cached
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(item)
+        with self._cache_lock:
+            for idx, item in enumerate(cleaned):
+                key = self._cache_key(item)
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    self.cache_hits += 1
+                    results[idx] = cached
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(item)
 
         if missing_texts:
-            computed = self._compute_sync(missing_texts, batch_size=batch_size)
+            computed, used_fallback = self._compute_sync(missing_texts, batch_size=batch_size)
+            # 远端模式临时降级为本地哈希向量时绝不写入缓存，避免 API 恢复后永久污染 Milvus 检索
+            should_cache = not (self.remote_enabled and used_fallback)
             for idx, text_val, vec in zip(missing_indices, missing_texts, computed):
-                self._put_cache(self._cache_key(text_val), vec)
+                if should_cache:
+                    self._put_cache(self._cache_key(text_val), vec)
                 results[idx] = vec
 
         return [v if v is not None else self.local_embed("", self.dim) for v in results]
@@ -139,30 +173,35 @@ class EmbeddingService:
         missing_indices: List[int] = []
         missing_texts: List[str] = []
 
-        for idx, item in enumerate(cleaned):
-            key = self._cache_key(item)
-            cached = self._cache.get(key)
-            if cached is not None:
-                self.cache_hits += 1
-                results[idx] = cached
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(item)
+        with self._cache_lock:
+            for idx, item in enumerate(cleaned):
+                key = self._cache_key(item)
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    self.cache_hits += 1
+                    results[idx] = cached
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(item)
 
         if missing_texts:
-            computed = await self._compute_async(missing_texts, batch_size=batch_size)
+            computed, used_fallback = await self._compute_async(missing_texts, batch_size=batch_size)
+            should_cache = not (self.remote_enabled and used_fallback)
             for idx, text_val, vec in zip(missing_indices, missing_texts, computed):
-                self._put_cache(self._cache_key(text_val), vec)
+                if should_cache:
+                    self._put_cache(self._cache_key(text_val), vec)
                 results[idx] = vec
 
         return [v if v is not None else self.local_embed("", self.dim) for v in results]
 
     # ── 远端调用与降级 ────────────────────────────────────────────────────────
 
-    def _compute_sync(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    def _compute_sync(self, texts: List[str], batch_size: int = 32) -> Tuple[List[List[float]], bool]:
         if not self.remote_enabled:
-            self.fallback_calls += len(texts)
-            return [self.local_embed(t, self.dim) for t in texts]
+            with self._cache_lock:
+                self.fallback_calls += len(texts)
+            return [self.local_embed(t, self.dim) for t in texts], True
 
         vectors: List[List[float]] = []
         url = f"{self.base_url}/embeddings"
@@ -171,24 +210,27 @@ class EmbeddingService:
             "Content-Type": "application/json",
         }
         try:
-            with httpx.Client(timeout=self.timeout_s) as client:
-                for start in range(0, len(texts), max(1, batch_size)):
-                    batch = texts[start : start + max(1, batch_size)]
-                    payload = self._build_payload(batch)
-                    resp = client.post(url, headers=headers, json=payload)
-                    resp.raise_for_status()
-                    vectors.extend(self._parse_response(resp.json(), len(batch)))
+            client = self._get_sync_client()
+            for start in range(0, len(texts), max(1, batch_size)):
+                batch = texts[start : start + max(1, batch_size)]
+                payload = self._build_payload(batch)
+                resp = client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                vectors.extend(self._parse_response(resp.json(), len(batch)))
+                with self._cache_lock:
                     self.remote_calls += 1
-            return vectors
+            return vectors, False
         except Exception as ex:
-            logger.warning("远端 Embedding API 调用失败，降级为本地确定性向量: %s", ex)
-            self.fallback_calls += len(texts)
-            return [self.local_embed(t, self.dim) for t in texts]
+            logger.warning("远端 Embedding API 调用失败，降级为本地确定性向量（不入缓存）: %s", ex)
+            with self._cache_lock:
+                self.fallback_calls += len(texts)
+            return [self.local_embed(t, self.dim) for t in texts], True
 
-    async def _compute_async(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    async def _compute_async(self, texts: List[str], batch_size: int = 32) -> Tuple[List[List[float]], bool]:
         if not self.remote_enabled:
-            self.fallback_calls += len(texts)
-            return [self.local_embed(t, self.dim) for t in texts]
+            with self._cache_lock:
+                self.fallback_calls += len(texts)
+            return [self.local_embed(t, self.dim) for t in texts], True
 
         vectors: List[List[float]] = []
         url = f"{self.base_url}/embeddings"
@@ -197,19 +239,21 @@ class EmbeddingService:
             "Content-Type": "application/json",
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s) as client:
-                for start in range(0, len(texts), max(1, batch_size)):
-                    batch = texts[start : start + max(1, batch_size)]
-                    payload = self._build_payload(batch)
-                    resp = await client.post(url, headers=headers, json=payload)
-                    resp.raise_for_status()
-                    vectors.extend(self._parse_response(resp.json(), len(batch)))
+            client = self._get_async_client()
+            for start in range(0, len(texts), max(1, batch_size)):
+                batch = texts[start : start + max(1, batch_size)]
+                payload = self._build_payload(batch)
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                vectors.extend(self._parse_response(resp.json(), len(batch)))
+                with self._cache_lock:
                     self.remote_calls += 1
-            return vectors
+            return vectors, False
         except Exception as ex:
-            logger.warning("远端异步 Embedding API 调用失败，降级为本地确定性向量: %s", ex)
-            self.fallback_calls += len(texts)
-            return [self.local_embed(t, self.dim) for t in texts]
+            logger.warning("远端异步 Embedding API 调用失败，降级为本地确定性向量（不入缓存）: %s", ex)
+            with self._cache_lock:
+                self.fallback_calls += len(texts)
+            return [self.local_embed(t, self.dim) for t in texts], True
 
     def _build_payload(self, batch: List[str]) -> Dict[str, Any]:
         safe_batch = [t if t.strip() else " " for t in batch]
@@ -282,10 +326,11 @@ class EmbeddingService:
         return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
     def _put_cache(self, key: str, vec: List[float]) -> None:
-        if len(self._cache) >= self._max_cache_size:
-            for k in list(self._cache)[: self._max_cache_size // 4]:
-                del self._cache[k]
-        self._cache[key] = vec
+        with self._cache_lock:
+            self._cache[key] = vec
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._max_cache_size:
+                self._cache.popitem(last=False)
 
     @staticmethod
     def _clean_text(value: Any) -> str:

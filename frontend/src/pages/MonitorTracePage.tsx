@@ -79,14 +79,16 @@ export function MonitorTracePage({
     }
   };
 
-  const loadData = async () => {
+  const loadData = async (signal?: AbortSignal) => {
     if (demoMode) {
       setMonitor(MOCK_MONITOR);
       const merged = [...demoTraces, ...MOCK_TRACES];
       setTraces(merged);
-      if (!selectedTrace && merged.length > 0) {
-        setSelectedTrace(merged[0]);
-      }
+      setSelectedTrace((prev) =>
+        prev && merged.some((t) => t.request_id === prev.request_id)
+          ? prev
+          : merged[0] || null
+      );
       setError(null);
       return;
     }
@@ -94,23 +96,30 @@ export function MonitorTracePage({
     setError(null);
     try {
       const [mRes, tRes] = await Promise.all([
-        echoMindApi.getMonitor(apiBase),
-        echoMindApi.getRecentToolTraces(apiBase, 20),
+        echoMindApi.getMonitor(apiBase, signal),
+        echoMindApi.getRecentToolTraces(apiBase, 20, signal),
       ]);
+      if (signal?.aborted) return;
+      const items = tRes.items || [];
       setMonitor(mRes);
-      setTraces(tRes.items || []);
-      if (tRes.items?.length && !selectedTrace) {
-        setSelectedTrace(tRes.items[0]);
-      }
+      setTraces(items);
+      setSelectedTrace((prev) =>
+        prev && items.some((t) => t.request_id === prev.request_id)
+          ? prev
+          : items[0] || null
+      );
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "加载监控数据失败");
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadData();
+    const controller = new AbortController();
+    loadData(controller.signal);
+    return () => controller.abort();
   }, [apiBase, demoMode, demoTraces]);
 
   const handleLookupTrace = async (e: React.FormEvent) => {
@@ -203,7 +212,7 @@ export function MonitorTracePage({
           <button
             type="button"
             className="btn-ghost"
-            onClick={loadData}
+            onClick={() => loadData()}
             disabled={loading}
           >
             <RefreshCw size={14} className={loading ? "spin-slow" : ""} />

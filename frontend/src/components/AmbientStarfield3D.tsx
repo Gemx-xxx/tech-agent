@@ -8,6 +8,22 @@ export function AmbientStarfield3D() {
     const container = containerRef.current;
     if (!container) return;
 
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: "high-performance",
+      });
+    } catch {
+      // 无 WebGL 环境静默降级为纯 CSS 星空渐变背景，防止白屏
+      return;
+    }
+
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(
       58,
@@ -17,11 +33,6 @@ export function AmbientStarfield3D() {
     );
     camera.position.z = 36;
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-      powerPreference: "high-performance",
-    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.setClearColor(0x000000, 0);
@@ -83,6 +94,7 @@ export function AmbientStarfield3D() {
 
     let mouseX = 0;
     let mouseY = 0;
+    let contextLost = false;
 
     const onPointerMove = (e: PointerEvent) => {
       mouseX = (e.clientX / window.innerWidth - 0.5) * 2;
@@ -94,6 +106,9 @@ export function AmbientStarfield3D() {
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
       renderer.setSize(window.innerWidth, window.innerHeight);
+      if (prefersReducedMotion && !contextLost) {
+        renderer.render(scene, camera);
+      }
     };
     window.addEventListener("resize", onResize);
 
@@ -101,6 +116,10 @@ export function AmbientStarfield3D() {
     const clock = new THREE.Clock();
 
     const animate = () => {
+      if (document.hidden || contextLost || prefersReducedMotion) {
+        rafId = 0;
+        return;
+      }
       const elapsed = clock.getElapsedTime();
       stars.rotation.y = elapsed * 0.018;
       stars.rotation.x = Math.sin(elapsed * 0.04) * 0.05;
@@ -113,18 +132,66 @@ export function AmbientStarfield3D() {
       rafId = requestAnimationFrame(animate);
     };
 
-    animate();
+    const startLoop = () => {
+      if (prefersReducedMotion) {
+        renderer.render(scene, camera);
+        return;
+      }
+      if (!rafId && !document.hidden && !contextLost) {
+        clock.getDelta();
+        rafId = requestAnimationFrame(animate);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const dom = renderer.domElement;
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    const onContextRestored = () => {
+      contextLost = false;
+      startLoop();
+    };
+    dom.addEventListener("webglcontextlost", onContextLost);
+    dom.addEventListener("webglcontextrestored", onContextRestored);
+
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      dom.removeEventListener("webglcontextlost", onContextLost);
+      dom.removeEventListener("webglcontextrestored", onContextRestored);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("resize", onResize);
       starGeo.dispose();
       starMat.dispose();
       grid.geometry.dispose();
+      // 显式释放 GridHelper 材质，消除 WebGL 材质内存泄漏
+      if (Array.isArray(gridMat)) {
+        gridMat.forEach((m) => m.dispose());
+      } else {
+        gridMat.dispose();
+      }
       renderer.dispose();
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
+      if (dom.parentNode === container) {
+        container.removeChild(dom);
       }
     };
   }, []);

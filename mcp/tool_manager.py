@@ -72,7 +72,7 @@ class ToolStats:
 # ── 熔断器 ────────────────────────────────────────────────────────────────────
 
 class CircuitBreaker:
-    """三态熔断器：CLOSED → OPEN → HALF_OPEN → CLOSED。"""
+    """三态熔断器：CLOSED → OPEN → HALF_OPEN（单探针互斥）→ CLOSED。"""
 
     def __init__(self, failure_threshold: int = 5, recovery_s: float = 60.0):
         self.threshold   = failure_threshold
@@ -80,27 +80,36 @@ class CircuitBreaker:
         self.state       = CircuitState.CLOSED
         self.fail_count  = 0
         self.opened_at:  Optional[float] = None
+        self._half_open_probe_in_flight = False
 
     def allow(self) -> bool:
         if self.state == CircuitState.CLOSED:
             return True
         if self.state == CircuitState.OPEN:
-            if time.monotonic() - self.opened_at >= self.recovery_s:  # type: ignore
+            if self.opened_at is not None and (time.monotonic() - self.opened_at >= self.recovery_s):
                 self.state = CircuitState.HALF_OPEN
+                self._half_open_probe_in_flight = True
                 return True
             return False
+        # HALF_OPEN：仅允许单探针通过，防止并发惊群打垮刚恢复的依赖
+        if self._half_open_probe_in_flight:
+            return False
+        self._half_open_probe_in_flight = True
         return True
 
     def record_success(self) -> None:
         self.fail_count = 0
         self.state = CircuitState.CLOSED
+        self._half_open_probe_in_flight = False
 
     def record_failure(self) -> None:
         self.fail_count += 1
-        if self.fail_count >= self.threshold:
+        was_half_open = self.state == CircuitState.HALF_OPEN
+        self._half_open_probe_in_flight = False
+        if was_half_open or self.fail_count >= self.threshold:
             self.state     = CircuitState.OPEN
             self.opened_at = time.monotonic()
-            logger.warning(f"熔断器打开（连续失败 {self.fail_count} 次）")
+            logger.warning(f"熔断器打开（连续失败 {self.fail_count} 次，half_open={was_half_open}）")
 
 
 # ── 工具定义 ──────────────────────────────────────────────────────────────────
@@ -158,6 +167,13 @@ class MCPToolManager:
         if not tool:
             return ToolResult(success=False, data=None, tool_name=name, error=f"工具不存在: {name}")
 
+        # 客户端/LLM 参数校验失败属于输入错误，不应计入熔断器故障连坐全站用户
+        try:
+            self._validate_params(tool, params)
+        except ValueError as val_ex:
+            logger.warning(f"工具参数校验失败（不触发熔断）: {name} — {val_ex}")
+            return ToolResult(success=False, data=None, tool_name=name, error=str(val_ex))
+
         cache_rerank_top_k = rerank_top_k if rerank_top_k > 0 and tool.supports_rerank else 0
 
         if use_cache and tool.cache_ttl > 0:
@@ -182,8 +198,6 @@ class MCPToolManager:
         t0 = time.monotonic()
         tool.stats.total += 1
         try:
-            self._validate_params(tool, params)
-
             data = await asyncio.wait_for(self._run_handler(tool, params, context), timeout=tool.timeout_s)
             latency = (time.monotonic() - t0) * 1000
 
@@ -274,9 +288,12 @@ class MCPToolManager:
 仅返回 JSON 字符串数组，例如: ["子查询1", "子查询2", "子查询3"]"""
         prompt = self._clean_text(prompt)
         try:
-            resp = await self._client.messages.create(
-                model=self._model, max_tokens=256, temperature=0.2,
-                messages=[{"role": "user", "content": prompt}],
+            resp = await asyncio.wait_for(
+                self._client.messages.create(
+                    model=self._model, max_tokens=256, temperature=0.2,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=10.0,
             )
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1
@@ -336,6 +353,16 @@ class MCPToolManager:
                 rewritten_queries=sub_queries,
             )
 
+        # 若全部命中均为熔断/超时降级占位条目，跳过无效的 LLM 重排
+        if all(isinstance(item, dict) and item.get("fallback") is True for item in merged):
+            return ToolResult(
+                success=True,
+                data=merged[:top_k],
+                tool_name=tool_name,
+                reranked=False,
+                rewritten_queries=sub_queries,
+            )
+
         reranked = await self._rerank(query, merged, top_k)
         return ToolResult(
             success=True,
@@ -365,9 +392,12 @@ class MCPToolManager:
         prompt = self._clean_text(prompt)
 
         try:
-            resp = await self._client.messages.create(
-                model=self._model, max_tokens=256, temperature=0.0,
-                messages=[{"role": "user", "content": prompt}],
+            resp = await asyncio.wait_for(
+                self._client.messages.create(
+                    model=self._model, max_tokens=256, temperature=0.0,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=10.0,
             )
             raw = extract_text_content(resp.content)
             s, e = raw.find("["), raw.rfind("]") + 1

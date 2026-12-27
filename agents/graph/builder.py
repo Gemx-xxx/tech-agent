@@ -41,11 +41,115 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import logging
+import os
+import time
 from typing import Any, Callable, List, Optional
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
+
+logger = logging.getLogger(__name__)
+
+
+class BoundedMemorySaver(MemorySaver):
+    """
+    基于官方 LangGraph InMemorySaver 的有界 LRU + TTL 薄封装：
+      - 限制内存中最多保留 max_threads 个线程检查点，超限按最久未使用淘汰，彻底根治长期运行 OOM；
+      - 超过 ttl_seconds 未访问的已完成会话检查点自动清理。
+    """
+
+    def __init__(self, max_threads: int = 512, ttl_seconds: float = 3600.0):
+        super().__init__()
+        self._max_threads = max(16, int(max_threads))
+        self._ttl_seconds = max(60.0, float(ttl_seconds))
+        self._thread_access: OrderedDict[str, float] = OrderedDict()
+
+    def _touch_and_evict(self, config: Any) -> None:
+        configurable = (config or {}).get("configurable") if isinstance(config, dict) else None
+        tid = str((configurable or {}).get("thread_id") or "")
+        now = time.monotonic()
+        if tid:
+            self._thread_access[tid] = now
+            self._thread_access.move_to_end(tid)
+
+        # 淘汰过期或超容的旧 thread_id
+        evict_ids: List[str] = []
+        for old_tid, ts in list(self._thread_access.items()):
+            if old_tid != tid and (now - ts > self._ttl_seconds):
+                evict_ids.append(old_tid)
+        for old_tid in evict_ids:
+            self._evict_thread(old_tid)
+
+        while len(self._thread_access) > self._max_threads:
+            oldest_tid, _ = self._thread_access.popitem(last=False)
+            self._evict_thread(oldest_tid)
+
+    def _evict_thread(self, thread_id: str) -> None:
+        self._thread_access.pop(thread_id, None)
+        try:
+            self.storage.pop(thread_id, None)
+        except Exception:
+            pass
+        try:
+            for key in [k for k in list(self.writes.keys()) if k and k[0] == thread_id]:
+                self.writes.pop(key, None)
+        except Exception:
+            pass
+        try:
+            for key in [k for k in list(self.blobs.keys()) if k and k[0] == thread_id]:
+                self.blobs.pop(key, None)
+        except Exception:
+            pass
+
+    def put(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        out = super().put(config, checkpoint, metadata, new_versions)
+        self._touch_and_evict(config)
+        return out
+
+    async def aput(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        out = await super().aput(config, checkpoint, metadata, new_versions)
+        self._touch_and_evict(config)
+        return out
+
+
+def create_checkpointer() -> Any:
+    """
+    可插拔 LangGraph Checkpointer 工厂（LANGGRAPH_CHECKPOINTER=memory|sqlite|redis）：
+      - memory（默认）：BoundedMemorySaver（有界 LRU/TTL，防 OOM）
+      - sqlite：挂载官方 langgraph-checkpoint-sqlite（需安装）
+      - redis：挂载官方 langgraph-checkpoint-redis（需 Redis 8 / Redis Stack）
+    """
+    mode = os.getenv("LANGGRAPH_CHECKPOINTER", "memory").strip().lower()
+    if mode == "sqlite":
+        try:
+            import sqlite3
+            from langgraph.checkpoint.sqlite import SqliteSaver  # type: ignore
+
+            db_path = os.getenv("LANGGRAPH_SQLITE_PATH", "./data/eval/checkpoints.sqlite")
+            os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            logger.info("LangGraph Checkpointer 已启用 SqliteSaver: %s", db_path)
+            return SqliteSaver(conn)
+        except Exception as ex:
+            logger.warning("SqliteSaver 初始化失败，回退 BoundedMemorySaver: %s", ex)
+    elif mode == "redis":
+        try:
+            from langgraph.checkpoint.redis import RedisSaver  # type: ignore
+
+            redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+            saver = RedisSaver(redis_url=redis_url)
+            saver.setup()
+            logger.info("LangGraph Checkpointer 已启用 RedisSaver")
+            return saver
+        except Exception as ex:
+            logger.warning("RedisSaver 初始化失败（需 Redis 8+/Redis Stack），回退 BoundedMemorySaver: %s", ex)
+
+    max_threads = int(os.getenv("LANGGRAPH_CHECKPOINT_MAX_THREADS", "512") or "512")
+    ttl_s = float(os.getenv("LANGGRAPH_CHECKPOINT_TTL_S", "3600") or "3600")
+    return BoundedMemorySaver(max_threads=max_threads, ttl_seconds=ttl_s)
 
 from agents.graph.nodes import (
     make_clarification_node,
@@ -216,10 +320,14 @@ def build_zhilu_graph(
     builder.add_edge("clarification", "memory_write")
     builder.add_edge("rag", "router")
 
-    # 4. 路由 → 人工审批（可选 interrupt）→ 复合任务拆解 → 经验召回 → Wave 1 Send() 并行扇出
+    # 4. 路由 → 人工审批（可选 interrupt，已审批决断则跳过防二次挂起）→ 复合任务拆解 → 经验召回 → Wave 1 Send() 并行扇出
     def route_after_router(state: ZhiLuGraphState) -> str:
         primary = state.get("primary_agent") or "general"
-        if primary == "escalation" and state.get("require_human_approval"):
+        if (
+            primary == "escalation"
+            and state.get("require_human_approval")
+            and not state.get("human_approval_decision")
+        ):
             return "human_approval"
         return "task_decompose"
 
@@ -348,5 +456,5 @@ def build_zhilu_graph(
 
     builder.add_edge("memory_write", END)
 
-    compiled_checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+    compiled_checkpointer = checkpointer if checkpointer is not None else create_checkpointer()
     return builder.compile(checkpointer=compiled_checkpointer)

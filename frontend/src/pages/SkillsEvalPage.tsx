@@ -52,7 +52,7 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reloadNotice, setReloadNotice] = useState<string | null>(null);
 
-  const loadSkills = async () => {
+  const loadSkills = async (signal?: AbortSignal) => {
     if (demoMode) {
       setSkillsData(MOCK_SKILLS);
       setErrorMsg(null);
@@ -62,16 +62,20 @@ export function SkillsEvalPage({ apiBase, demoMode }: SkillsEvalPageProps) {
       return;
     }
     try {
-      const res = await echoMindApi.getSkills(apiBase);
+      const res = await echoMindApi.getSkills(apiBase, signal);
+      if (signal?.aborted) return;
       setSkillsData(res);
       setErrorMsg(null);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setErrorMsg(err instanceof Error ? err.message : "加载 Skills 失败");
     }
   };
 
   useEffect(() => {
-    loadSkills();
+    const controller = new AbortController();
+    loadSkills(controller.signal);
+    return () => controller.abort();
   }, [apiBase, demoMode]);
 
   const handleReloadSkills = async () => {

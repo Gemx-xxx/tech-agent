@@ -132,7 +132,7 @@ export function KnowledgeLabPage({ apiBase, demoMode }: KnowledgeLabPageProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const loadStats = async () => {
+  const loadStats = async (signal?: AbortSignal) => {
     if (demoMode) {
       setTotalChunks(MOCK_KNOWLEDGE_STATS.total_chunks);
       setLayerStats(MOCK_KNOWLEDGE_STATS.layers || {});
@@ -146,19 +146,23 @@ export function KnowledgeLabPage({ apiBase, demoMode }: KnowledgeLabPageProps) {
     setLoadingStats(true);
     setErrorMsg(null);
     try {
-      const res = await echoMindApi.getKnowledgeStats(apiBase);
+      const res = await echoMindApi.getKnowledgeStats(apiBase, signal);
+      if (signal?.aborted) return;
       setTotalChunks(res.total_chunks);
       setLayerStats(res.layers || {});
       setBackendInfo(res.backend || null);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setErrorMsg(err instanceof Error ? err.message : "加载知识库统计失败");
     } finally {
-      setLoadingStats(false);
+      if (!signal?.aborted) setLoadingStats(false);
     }
   };
 
   useEffect(() => {
-    loadStats();
+    const controller = new AbortController();
+    loadStats(controller.signal);
+    return () => controller.abort();
   }, [apiBase, demoMode]);
 
   const executeSearch = async (
@@ -300,7 +304,7 @@ export function KnowledgeLabPage({ apiBase, demoMode }: KnowledgeLabPageProps) {
         <button
           type="button"
           className="btn-ghost"
-          onClick={loadStats}
+          onClick={() => loadStats()}
           disabled={loadingStats}
         >
           <RefreshCw size={14} className={loadingStats ? "spin-slow" : ""} />
@@ -938,13 +942,18 @@ export function KnowledgeLabPage({ apiBase, demoMode }: KnowledgeLabPageProps) {
               </span>
               」与学科「{docSubject || "通用"}」
             </div>
-            <label className="btn-ghost" style={{ marginTop: 4 }}>
-              选择文件导入 Milvus
+            <label className="btn-ghost" style={{ marginTop: 4, opacity: saving ? 0.6 : 1 }}>
+              {saving ? "导入中..." : "选择文件导入 Milvus"}
               <input
                 type="file"
                 accept=".txt,.md,.json"
+                disabled={saving}
                 style={{ display: "none" }}
-                onChange={(e) => handleUpload(e.target.files?.[0])}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  handleUpload(file);
+                }}
               />
             </label>
           </div>

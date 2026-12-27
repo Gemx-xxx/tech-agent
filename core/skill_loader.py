@@ -34,7 +34,7 @@ class Skill:
         if not self.enabled:
             return False
 
-        if self.agents and agent_type and agent_type.lower() not in self.agents:
+        if self.agents and (not agent_type or agent_type.lower() not in self.agents):
             return False
 
         if not self.keywords:
@@ -133,13 +133,16 @@ class SkillManager:
         for skill in self._skills:
             if not skill.matches(message, agent_type):
                 continue
+            if remaining < 80:
+                break
             matched_keywords = [
                 keyword for keyword in skill.keywords
                 if keyword.lower() in lowered_message
             ]
             block = skill.to_prompt_block()
             if len(block) > remaining:
-                block = block[:remaining].rstrip() + "\n..."
+                cut = max(0, remaining - 4)
+                block = block[:cut].rstrip() + "\n..."
             blocks.append(block)
             matched.append((skill, matched_keywords))
             remaining -= len(block)
@@ -172,11 +175,20 @@ class SkillManager:
         )
 
     def summary(self) -> Dict[str, Any]:
-        """返回 Skill 管理器状态，用于 /skills 接口和排障。"""
+        """返回 Skill 管理器状态（脱敏为相对路径，避免泄露宿主机目录）。"""
+        safe_skills = []
+        for skill in self._skills:
+            item = skill.to_summary()
+            try:
+                rel = Path(skill.path).resolve().relative_to(self.root_dir)
+                item["path"] = str(rel).replace("\\", "/")
+            except Exception:
+                item["path"] = Path(skill.path).name
+            safe_skills.append(item)
         return {
-            "root_dir": str(self.root_dir),
+            "root_dir": self.root_dir.name,
             "count": len(self._skills),
-            "skills": [skill.to_summary() for skill in self._skills],
+            "skills": safe_skills,
             "errors": self.errors,
         }
 
@@ -211,14 +223,25 @@ class SkillManager:
         lines.append("========================================================")
         logger.info("\n".join(lines))
 
+    def _is_within_root(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(self.root_dir)
+            return True
+        except Exception:
+            logger.warning("忽略越界符号链接 Skill 文件: %s", path)
+            return False
+
     def _discover_files(self, root_dir: Path) -> Iterable[Path]:
-        """发现可加载文件，优先读取目录规范文件 SKILL.md。"""
-        skill_md_files = sorted(root_dir.rglob("SKILL.md"))
+        """发现可加载文件，优先读取目录规范文件 SKILL.md，并阻止符号链接逃逸 root_dir。"""
+        skill_md_files = [p for p in sorted(root_dir.rglob("SKILL.md")) if self._is_within_root(p)]
         yielded = {path.resolve() for path in skill_md_files}
         for path in skill_md_files:
             yield path
 
         for path in sorted(root_dir.rglob("*")):
+            if not self._is_within_root(path):
+                continue
             resolved = path.resolve()
             if resolved in yielded or not path.is_file():
                 continue

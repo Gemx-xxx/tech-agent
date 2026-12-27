@@ -28,24 +28,55 @@ import type {
 const STORAGE_KEY = "zhilu_api_base";
 const LEGACY_STORAGE_KEY = "echomind_api_base";
 
+/**
+ * 校验并归一化后端 API 地址：
+ * 仅允许同源相对路径（如 /api）、当前站点同源地址或本机开发地址（localhost / 127.0.0.1），
+ * 防止 localStorage 被篡改后把学生对话或上传文件外泄至任意第三方域名。
+ */
+export function sanitizeApiBase(raw: string | null | undefined): string {
+  const val = (raw || "").trim();
+  if (!val) return "/api";
+  if (val.startsWith("/") && !val.startsWith("//")) {
+    return val.replace(/\/+$/, "") || "/api";
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "/api";
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLocal = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+    const isSameOrigin =
+      typeof window !== "undefined" && parsed.origin === window.location.origin;
+    if (isLocal || isSameOrigin) {
+      return val.replace(/\/+$/, "");
+    }
+  } catch {
+    // invalid URL -> fallback
+  }
+  return "/api";
+}
+
 export function getSavedApiBase(): string {
   try {
-    return (
+    const saved =
       localStorage.getItem(STORAGE_KEY) ||
       localStorage.getItem(LEGACY_STORAGE_KEY) ||
-      "/api"
-    );
+      "/api";
+    return sanitizeApiBase(saved);
   } catch {
     return "/api";
   }
 }
 
-export function saveApiBase(url: string): void {
+export function saveApiBase(url: string): string {
+  const safe = sanitizeApiBase(url);
   try {
-    localStorage.setItem(STORAGE_KEY, url.trim() || "/api");
+    localStorage.setItem(STORAGE_KEY, safe);
   } catch {
     // ignore storage errors
   }
+  return safe;
 }
 
 export class ApiError extends Error {
@@ -64,7 +95,7 @@ async function requestJson<T>(
   path: string,
   init?: RequestInit
 ): Promise<T> {
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const normalizedBase = sanitizeApiBase(baseUrl);
   const url = `${normalizedBase}${path}`;
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -89,7 +120,7 @@ async function requestText(
   path: string,
   init?: RequestInit
 ): Promise<string> {
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const normalizedBase = sanitizeApiBase(baseUrl);
   const url = `${normalizedBase}${path}`;
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -101,17 +132,19 @@ async function requestText(
 
 export const echoMindApi = {
   // ── 1. 健康检查与 LangGraph 拓扑 ───────────────────────────────────────────
-  health: (baseUrl: string) => requestJson<HealthResponse>(baseUrl, "/health"),
+  health: (baseUrl: string, signal?: AbortSignal) =>
+    requestJson<HealthResponse>(baseUrl, "/health", { signal }),
 
-  getGraphMermaid: (baseUrl: string) =>
-    requestJson<GraphMermaidResponse>(baseUrl, "/graph/mermaid"),
+  getGraphMermaid: (baseUrl: string, signal?: AbortSignal) =>
+    requestJson<GraphMermaidResponse>(baseUrl, "/graph/mermaid", { signal }),
 
   // ── 2. 对话、SSE 流式进度与人工审批恢复 ───────────────────────────────────
-  chat: (baseUrl: string, body: ChatRequest) =>
+  chat: (baseUrl: string, body: ChatRequest, signal?: AbortSignal) =>
     requestJson<ChatResponse>(baseUrl, "/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal,
     }),
 
   resumeChat: (baseUrl: string, body: ChatResumeRequest) =>
@@ -130,7 +163,7 @@ export const echoMindApi = {
     onEvent: (evt: ChatStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<ChatResponse> => {
-    const normalizedBase = baseUrl.replace(/\/+$/, "");
+    const normalizedBase = sanitizeApiBase(baseUrl);
     const res = await fetch(`${normalizedBase}/chat/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -143,6 +176,7 @@ export const echoMindApi = {
     }
 
     let finalResponse: ChatResponse | null = null;
+    let streamError: string | null = null;
     const parser = createParser({
       onEvent: (msg) => {
         if (!msg.data) return;
@@ -151,6 +185,8 @@ export const echoMindApi = {
           onEvent(parsed);
           if (parsed.event === "final" && parsed.data) {
             finalResponse = parsed.data as ChatResponse;
+          } else if (parsed.event === "error") {
+            streamError = String(parsed.message || "流式服务端发生异常");
           }
         } catch {
           // ignore malformed partial frame
@@ -160,13 +196,24 @@ export const echoMindApi = {
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      parser.feed(decoder.decode(value, { stream: true }));
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        parser.feed(decoder.decode(value, { stream: true }));
+      }
+      const tail = decoder.decode();
+      if (tail) {
+        parser.feed(tail);
+      }
+      parser.reset({ consume: true });
+    } finally {
+      reader.releaseLock();
     }
-    parser.reset({ consume: true });
 
+    if (streamError) {
+      throw new ApiError(500, streamError);
+    }
     if (!finalResponse) {
       throw new ApiError(500, "流式响应未返回最终结果事件");
     }
@@ -188,7 +235,8 @@ export const echoMindApi = {
       status?: string;
       failure_reason?: string;
       limit?: number;
-    }
+    },
+    signal?: AbortSignal
   ) => {
     const params = new URLSearchParams();
     if (opts?.priority && opts.priority !== "all") params.set("priority", opts.priority);
@@ -200,7 +248,8 @@ export const echoMindApi = {
     const qs = params.toString();
     return requestJson<BadCaseListResponse>(
       baseUrl,
-      `/bad-cases${qs ? `?${qs}` : ""}`
+      `/bad-cases${qs ? `?${qs}` : ""}`,
+      { signal }
     );
   },
 
@@ -219,28 +268,36 @@ export const echoMindApi = {
       }
     ),
 
-  listReflections: (baseUrl: string, agentType?: string, limit = 50) => {
+  listReflections: (
+    baseUrl: string,
+    agentType?: string,
+    limit = 50,
+    signal?: AbortSignal
+  ) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (agentType && agentType !== "all") {
       params.set("agent_type", agentType);
     }
     return requestJson<ReflectionsListResponse>(
       baseUrl,
-      `/reflections?${params.toString()}`
+      `/reflections?${params.toString()}`,
+      { signal }
     );
   },
 
   // ── 4. 动态 Skills ────────────────────────────────────────────────────────
-  getSkills: (baseUrl: string) => requestJson<SkillsResponse>(baseUrl, "/skills"),
+  getSkills: (baseUrl: string, signal?: AbortSignal) =>
+    requestJson<SkillsResponse>(baseUrl, "/skills", { signal }),
 
   reloadSkills: (baseUrl: string) =>
     requestJson<SkillsResponse>(baseUrl, "/skills/reload", { method: "POST" }),
 
   // ── 5. 监控、Prometheus 指标与工具轨迹 ────────────────────────────────────
-  getMonitor: (baseUrl: string) =>
-    requestJson<MonitorResponse>(baseUrl, "/monitor"),
+  getMonitor: (baseUrl: string, signal?: AbortSignal) =>
+    requestJson<MonitorResponse>(baseUrl, "/monitor", { signal }),
 
-  getMetricsText: (baseUrl: string) => requestText(baseUrl, "/metrics"),
+  getMetricsText: (baseUrl: string, signal?: AbortSignal) =>
+    requestText(baseUrl, "/metrics", { signal }),
 
   getToolTrace: (baseUrl: string, requestId: string) =>
     requestJson<ToolTraceResponse>(
@@ -248,10 +305,11 @@ export const echoMindApi = {
       `/trace/tool/${encodeURIComponent(requestId)}`
     ),
 
-  getRecentToolTraces: (baseUrl: string, limit = 20) =>
+  getRecentToolTraces: (baseUrl: string, limit = 20, signal?: AbortSignal) =>
     requestJson<RecentToolTracesResponse>(
       baseUrl,
-      `/trace/tools?limit=${encodeURIComponent(String(limit))}`
+      `/trace/tools?limit=${encodeURIComponent(String(limit))}`,
+      { signal }
     ),
 
   // ── 6. Milvus 分层知识库 ──────────────────────────────────────────────────
@@ -277,8 +335,8 @@ export const echoMindApi = {
     });
   },
 
-  getKnowledgeStats: (baseUrl: string) =>
-    requestJson<KnowledgeStatsResponse>(baseUrl, "/knowledge/stats"),
+  getKnowledgeStats: (baseUrl: string, signal?: AbortSignal) =>
+    requestJson<KnowledgeStatsResponse>(baseUrl, "/knowledge/stats", { signal }),
 
   addKnowledge: (baseUrl: string, documents: KnowledgeAddDoc[]) =>
     requestJson<KnowledgeMutationResponse>(baseUrl, "/knowledge/add", {

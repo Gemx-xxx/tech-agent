@@ -132,10 +132,15 @@ class PerformanceMonitor:
         self._webhook      = webhook_url
         self._detector     = AnomalyDetector()
 
-        self._alerts:      List[Alert]      = []
-        self._suggestions: List[Suggestion] = []
-        self._active       = False
-        self._task:        Optional[asyncio.Task] = None
+        self._alerts:          deque[Alert] = deque(maxlen=500)
+        self._alert_cooldowns: Dict[str, float] = {}
+        self._alert_cooldown_s = 300.0
+        self._suggestions:     List[Suggestion] = []
+        self._active           = False
+        self._task:            Optional[asyncio.Task] = None
+        self._webhook_tasks:   set[asyncio.Task] = set()
+        self._webhook_client:  Optional[httpx.AsyncClient] = None
+        self._last_agent_totals: Dict[str, int] = {}
 
         # Prometheus 指标（可选）
         self._prom: Dict[str, Any] = {}
@@ -169,6 +174,21 @@ class PerformanceMonitor:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        for t in list(self._webhook_tasks):
+            t.cancel()
+        if self._webhook_tasks:
+            await asyncio.gather(*self._webhook_tasks, return_exceptions=True)
+            self._webhook_tasks.clear()
+        if self._webhook_client is not None and not self._webhook_client.is_closed:
+            await self._webhook_client.aclose()
+            self._webhook_client = None
+
+    def record_request(self, agent_key: str, latency_ms: float) -> None:
+        """在单次请求完成时精确记录单次延迟与总请求数，避免空流量重复采样污染分位数。"""
+        if "requests_total" in self._prom:
+            self._prom["requests_total"].inc()
+        if "agent_latency_ms" in self._prom:
+            self._prom["agent_latency_ms"].labels(agent=agent_key).observe(max(0.0, float(latency_ms)))
 
     # ── 采集循环 ──────────────────────────────────────────────────────────────
 
@@ -195,21 +215,24 @@ class PerformanceMonitor:
         for agent_key, s in agent_stats.items():
             sr  = s["success_rate"]
             ms  = s["avg_ms"]
+            total = int(s.get("total", 0))
+            has_new_traffic = total > self._last_agent_totals.get(agent_key, 0)
+            self._last_agent_totals[agent_key] = total
 
-            # 异常检测
-            for metric, value in [("agent_success_rate", sr), ("agent_avg_ms", ms)]:
-                anomaly = self._detector.record(f"{metric}:{agent_key}", value)
-                if anomaly:
-                    logger.warning(f"异常检测 [{agent_key}] {metric}={value:.3f} z={anomaly['z_score']}")
+            # 仅在有新流量时喂给异常检测与直方图，防止静默期常量重复采样失真
+            if has_new_traffic:
+                for metric, value in [("agent_success_rate", sr), ("agent_avg_ms", ms)]:
+                    anomaly = self._detector.record(f"{metric}:{agent_key}", value)
+                    if anomaly:
+                        logger.warning(f"异常检测 [{agent_key}] {metric}={value:.3f} z={anomaly['z_score']}")
+                self._check_threshold("agent_success_rate", sr, agent_key)
+                self._check_threshold("agent_avg_ms", ms, agent_key)
+                if "agent_latency_ms" in self._prom:
+                    self._prom["agent_latency_ms"].labels(agent=agent_key).observe(ms)
 
-            # 阈值告警
-            self._check_threshold("agent_success_rate", sr, agent_key)
-            self._check_threshold("agent_avg_ms", ms, agent_key)
-
-            # Prometheus
+            # Prometheus Gauge 始终刷新当前状态
             if "agent_success_rate" in self._prom:
                 self._prom["agent_success_rate"].labels(agent=agent_key).set(sr)
-                self._prom["agent_latency_ms"].labels(agent=agent_key).observe(ms)
 
             routing_penalties[agent_key] = self._routing_penalty(sr, ms)
 
@@ -257,18 +280,27 @@ class PerformanceMonitor:
         triggered = (operator == "less_than" and value < threshold) or \
                     (operator == "greater_than" and value > threshold)
         if triggered:
+            metric_key = f"{metric}:{label}"
+            now_mono = time.monotonic()
+            last_fired = self._alert_cooldowns.get(metric_key, 0.0)
+            if now_mono - last_fired < self._alert_cooldown_s:
+                return
+            self._alert_cooldowns[metric_key] = now_mono
+
             alert = Alert(
                 severity=severity,
-                metric=f"{metric}:{label}",
+                metric=metric_key,
                 message=f"{label} 的 {metric} = {value:.3f}，阈值 {threshold}",
                 value=value,
                 threshold=threshold,
             )
             self._alerts.append(alert)
             logger.warning(f"[{severity.value.upper()}] {alert.message}")
-            # 异步发送 Webhook（不阻塞采集循环）
+            # 异步发送 Webhook（持有任务引用防止被 GC 提前销毁）
             if self._webhook:
-                asyncio.create_task(self._send_webhook(alert))
+                task = asyncio.create_task(self._send_webhook(alert))
+                self._webhook_tasks.add(task)
+                task.add_done_callback(self._webhook_tasks.discard)
 
     def _generate_routing_suggestions(self, agent_stats: Dict[str, Any]) -> None:
         """
@@ -297,8 +329,9 @@ class PerformanceMonitor:
 
     async def _send_webhook(self, alert: Alert) -> None:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as c:
-                await c.post(self._webhook, json=asdict(alert))  # type: ignore
+            if self._webhook_client is None or self._webhook_client.is_closed:
+                self._webhook_client = httpx.AsyncClient(timeout=5.0)
+            await self._webhook_client.post(self._webhook, json=asdict(alert))  # type: ignore
         except Exception as ex:
             logger.error(f"Webhook 发送失败: {ex}")
 

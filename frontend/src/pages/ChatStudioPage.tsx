@@ -145,6 +145,7 @@ export function ChatStudioPage({
   const [lastMeta, setLastMeta] = useState<ChatResponse | null>(null);
   const [inspectedTrace, setInspectedTrace] = useState<ToolTraceRecord | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
 
   // HITL approval state per thread_id
   const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
@@ -158,11 +159,13 @@ export function ChatStudioPage({
   const [feedbackExpectedIntent, setFeedbackExpectedIntent] = useState("");
   const [feedbackComment, setFeedbackComment] = useState("");
   const [feedbackSubmittingId, setFeedbackSubmittingId] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [submittedFeedback, setSubmittedFeedback] = useState<
     Record<string, FeedbackSubmitState>
   >({});
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -178,6 +181,10 @@ export function ChatStudioPage({
         "欢迎来到「知路 ZhiLu v3.1」多 Agent 智能教育辅导平台。已完整接入 21 个后端接口：前置安全护栏（input_guard）→ 三层学情记忆与冲突消解 → 三路融合意图识别 → 按需任务拆解与 Wave 1/Wave 2 并行编排 → LangGraph SSE 流式进度与人工审批断点 → Reflexion 质量闭环与 Bad Case 反馈。",
     },
   ]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages.length, streamNodes.length]);
 
   const stopStream = () => {
     abortControllerRef.current?.abort();
@@ -248,12 +255,16 @@ export function ChatStudioPage({
           controller.signal
         );
       } else {
-        res = await echoMindApi.chat(apiBase, {
-          message: messageText,
-          user_id: userId.trim() || "student_01",
-          conv_id: convId,
-          require_human_approval: requireHumanApproval,
-        });
+        res = await echoMindApi.chat(
+          apiBase,
+          {
+            message: messageText,
+            user_id: userId.trim() || "student_01",
+            conv_id: convId,
+            require_human_approval: requireHumanApproval,
+          },
+          controller.signal
+        );
       }
 
       setConvId(res.conv_id);
@@ -395,6 +406,7 @@ export function ChatStudioPage({
   ) => {
     if (!msg.meta || feedbackSubmittingId) return;
     setFeedbackSubmittingId(msg.id);
+    setFeedbackError(null);
     try {
       if (demoMode) {
         await new Promise((r) => setTimeout(r, 220));
@@ -439,8 +451,8 @@ export function ChatStudioPage({
         setFeedbackComment("");
         setFeedbackExpectedIntent("");
       }
-    } catch {
-      // keep form open on transient error
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : "提交反馈失败，请稍后重试");
     } finally {
       setFeedbackSubmittingId(null);
     }
@@ -449,13 +461,16 @@ export function ChatStudioPage({
   const handleLoadTrace = async (requestId: string) => {
     if (!requestId || demoMode) return;
     setTraceLoading(true);
+    setTraceError(null);
     try {
       const res = await echoMindApi.getToolTrace(apiBase, requestId);
       if (res.found && "request_id" in res.trace) {
         setInspectedTrace(res.trace as ToolTraceRecord);
+      } else {
+        setTraceError(`未查到请求 ${requestId} 的工具调用轨迹`);
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      setTraceError(err instanceof Error ? err.message : "加载工具轨迹失败");
     } finally {
       setTraceLoading(false);
     }
@@ -1497,6 +1512,11 @@ export function ChatStudioPage({
                               {feedbackSubmittingId === m.id ? "提交中..." : "提交"}
                             </button>
                           </div>
+                          {feedbackError && (
+                            <div style={{ fontSize: 11.5, color: "#fda4af" }}>
+                              反馈提交失败：{feedbackError}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1505,7 +1525,33 @@ export function ChatStudioPage({
               </div>
             );
           })}
+          <div ref={messagesEndRef} />
         </div>
+
+        {traceError && (
+          <div
+            className="glass-subcard"
+            style={{
+              padding: "8px 12px",
+              borderColor: "rgba(251,113,133,0.45)",
+              fontSize: 12,
+              color: "#fda4af",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+            }}
+          >
+            <span>{traceError}</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: "2px 8px", fontSize: 11 }}
+              onClick={() => setTraceError(null)}
+            >
+              关闭
+            </button>
+          </div>
+        )}
 
         {/* Inline Tool Trace Drawer if inspected */}
         {inspectedTrace && (

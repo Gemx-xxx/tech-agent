@@ -8,7 +8,9 @@ services:
     image: redis:7-alpine
     container_name: echomind-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    environment:
+      - REDISCLI_AUTH=${REDIS_PASSWORD:-echomind123}
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-echomind123}
     volumes:
       - redis-data:/data
@@ -16,7 +18,7 @@ services:
     networks:
       - echomind-network
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-echomind123}", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -51,11 +53,11 @@ services:
     image: minio/minio:RELEASE.2023-03-20T20-16-18Z
     container_name: zhilu-milvus-minio
     environment:
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-zhilu_minio_user}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-zhilu_minio_pass_change_me}
     ports:
-      - "9001:9001"
-      - "9000:9000"
+      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:9000:9000"
     volumes:
       - minio-data:/minio_data
     command: minio server /minio_data --console-address ":9001"
@@ -73,14 +75,14 @@ services:
     image: milvusdb/milvus:v2.5.6
     container_name: zhilu-milvus-standalone
     command: ["milvus", "run", "standalone"]
-    security_opt:
-      - seccomp:unconfined
     environment:
       ETCD_ENDPOINTS: etcd:2379
       MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-zhilu_minio_user}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-zhilu_minio_pass_change_me}
     ports:
-      - "19530:19530"   # gRPC 向量检索端口
-      - "9091:9091"     # 健康检查 / Metrics 端口
+      - "127.0.0.1:19530:19530"   # 仅回环监听，防止公网直连无鉴权 gRPC
+      - "127.0.0.1:9091:9091"     # 仅回环监听健康检查 / Metrics
     volumes:
       - milvus-data:/var/lib/milvus
     depends_on:
@@ -100,15 +102,14 @@ services:
 
   # ── Prometheus 监控 ─────────────────────────────────────────────────────────
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.55.1
     container_name: echomind-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=200h'
-      - '--web.enable-lifecycle'
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -130,7 +131,7 @@ services:
       target: production
     container_name: echomind-app
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
@@ -152,7 +153,8 @@ services:
     networks:
       - echomind-network
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      # python:3.12-slim 镜像未安装 curl，统一使用零依赖 Python urllib 健康检查避免 nginx 死等
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5).read()"]
       interval: 30s
       timeout: 10s
       retries: 3

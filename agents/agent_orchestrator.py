@@ -111,18 +111,33 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 @dataclass
 class AgentStats:
-    """Agent 运行时统计，供 Monitor 和路由决策使用。"""
+    """Agent 运行时统计（滑动窗口 + 累计计数），供 Monitor 和路由决策使用。"""
     total:           int   = 0
     success:         int   = 0
     total_ms:        float = 0.0
     monitor_penalty: float = 0.0
+    _recent_outcomes: deque[tuple[bool, float]] = field(
+        default_factory=lambda: deque(maxlen=100),
+        repr=False,
+    )
+
+    def record(self, ok: bool, latency_ms: float) -> None:
+        self.total += 1
+        if ok:
+            self.success += 1
+        self.total_ms += latency_ms
+        self._recent_outcomes.append((ok, latency_ms))
 
     @property
     def success_rate(self) -> float:
+        if self._recent_outcomes:
+            return sum(1 for ok, _ in self._recent_outcomes if ok) / len(self._recent_outcomes)
         return self.success / self.total if self.total else 1.0
 
     @property
     def avg_ms(self) -> float:
+        if self._recent_outcomes:
+            return sum(ms for _, ms in self._recent_outcomes) / len(self._recent_outcomes)
         return self.total_ms / self.total if self.total else 0.0
 
     def routing_score(self) -> float:
@@ -238,8 +253,6 @@ class BaseAgent:
         self._model = self.profile.model or model
         self._skill_manager = skill_manager
         self.stats = AgentStats()
-        self._last_tools_used: List[str] = []
-        self._last_tool_traces: List[Dict[str, Any]] = []
         self._shared_tools: Dict[str, AgentToolSpec] = {}
 
     def get_tools(self) -> Dict[str, AgentToolSpec]:
@@ -250,14 +263,15 @@ class BaseAgent:
 
     async def handle(self, req: Request) -> AgentResponse:
         t0 = time.monotonic()
-        self.stats.total += 1
-        self._last_tools_used = []
-        self._last_tool_traces = []
         try:
-            content = await self._call_llm(req)
+            # _call_llm 直接返回 (content, tools_used, tool_traces)，彻底消除共享实例并发数据竞争
+            raw_out = await self._call_llm(req)
+            if isinstance(raw_out, tuple) and len(raw_out) == 3:
+                content, tools_used, tool_traces = raw_out
+            else:
+                content, tools_used, tool_traces = str(raw_out), [], []
             ms = (time.monotonic() - t0) * 1000
-            self.stats.success += 1
-            self.stats.total_ms += ms
+            self.stats.record(True, ms)
             escalate = self._needs_escalation(content)
             return AgentResponse(
                 agent_type=self.agent_type,
@@ -265,22 +279,22 @@ class BaseAgent:
                 success=True,
                 latency_ms=ms,
                 escalate=escalate,
-                tools_used=list(self._last_tools_used),
-                tool_traces=list(self._last_tool_traces),
+                tools_used=list(tools_used),
+                tool_traces=list(tool_traces),
             )
         except Exception as ex:
             ms = (time.monotonic() - t0) * 1000
-            self.stats.total_ms += ms
+            self.stats.record(False, ms)
             logger.error("%s 处理失败: %s", self.agent_type.value, ex)
             return AgentResponse(
                 agent_type=self.agent_type,
                 content="抱歉，当前辅导模块暂时不可用，请稍后重试或联系班主任老师协助。",
                 success=False,
                 latency_ms=ms,
-                tool_traces=list(self._last_tool_traces),
+                tool_traces=[],
             )
 
-    async def _call_llm(self, req: Request) -> str:
+    async def _call_llm(self, req: Request) -> tuple[str, List[str], List[Dict[str, Any]]]:
         """通过 LangGraph Agent ⇄ ToolNode 子图执行单 Agent 推理与工具闭环。"""
         content, tools_used, tool_traces = await run_agent_tool_subgraph(
             agent_type_value=self.agent_type.value,
@@ -295,9 +309,7 @@ class BaseAgent:
             anthropic_client=self._client,
             max_tool_rounds=_env_int("ECHOMIND_MAX_TOOL_ROUNDS", 3),
         )
-        self._last_tools_used = tools_used
-        self._last_tool_traces = tool_traces
-        return content
+        return content, tools_used, tool_traces
 
     @staticmethod
     def _validate_tool_input(spec: AgentToolSpec, args: Any) -> None:
@@ -1324,11 +1336,16 @@ class AgentOrchestrator:
             )
 
         scores = self._domain_scores(req)
-        available_scores = {
-            agent_type: score
-            for agent_type, score in scores.items()
-            if agent_type == AgentType.GENERAL or self._pool.get(agent_type)
-        }
+        available_scores: Dict[AgentType, float] = {}
+        for agent_type, score in scores.items():
+            if agent_type == AgentType.GENERAL or self._pool.get(agent_type):
+                pool_list = self._pool.get(agent_type) or []
+                best_penalty = min(
+                    (float(getattr(getattr(a, "stats", None), "monitor_penalty", 0.0) or 0.0) for a in pool_list),
+                    default=0.0,
+                )
+                # 让 Monitor 计算的在线降权系数在单实例池下也能真实影响领域路由打分
+                available_scores[agent_type] = score * max(0.1, 1.0 - best_penalty * 0.5)
         if not available_scores:
             return RoutingDecision(
                 primary_agent=AgentType.GENERAL,

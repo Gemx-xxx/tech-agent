@@ -136,11 +136,18 @@ def sanitize_and_validate_subtasks(
 
         raw_tid = str(raw.get("task_id", "")).strip() or f"t{idx}"
         if raw_tid in used_ids:
-            raw_tid = f"t{idx}"
+            seq = idx
+            candidate = f"t{seq}"
+            while candidate in used_ids:
+                seq += 1
+                candidate = f"t{seq}"
+            raw_tid = candidate
 
-        raw_deps = raw.get("depends_on") or []
+        raw_deps = raw.get("depends_on")
         if isinstance(raw_deps, str):
             raw_deps = [raw_deps]
+        elif not isinstance(raw_deps, list):
+            raw_deps = []
         deps = [str(d).strip() for d in raw_deps if str(d).strip() and str(d).strip() != raw_tid]
 
         validated.append(
@@ -322,7 +329,11 @@ class TaskDecomposer:
         )
 
         try:
-            resp = await chat_model.ainvoke([HumanMessage(content=prompt)])
+            import asyncio
+            resp = await asyncio.wait_for(
+                chat_model.ainvoke([HumanMessage(content=prompt)]),
+                timeout=12.0,
+            )
             raw = extract_langchain_text(getattr(resp, "content", resp))
             s, e = raw.find("["), raw.rfind("]") + 1
             if s < 0 or e <= s:

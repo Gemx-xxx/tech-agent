@@ -7,6 +7,7 @@
   3. 内置 120 条在线教育评测集 —— 100 条多元教育意图用例 + 20 条单轮/多轮辅导对话用例
   4. 基线持久化与回归检测 —— 与历史基线对比，发现退化 > 5% 的指标并输出可执行优化建议
 """
+import asyncio
 import json
 import logging
 import pathlib
@@ -111,18 +112,26 @@ AI 导师回复: {response}
         )
         prompt = self._clean_text(prompt)
         try:
-            resp = await self._client.messages.create(
-                model=self._model, max_tokens=256, temperature=0.0,
-                messages=[{"role": "user", "content": prompt}],
+            resp = await asyncio.wait_for(
+                self._client.messages.create(
+                    model=self._model, max_tokens=256, temperature=0.0,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=15.0,
             )
             raw = extract_text_content(resp.content)
             s, e = raw.find("{"), raw.rfind("}") + 1
             data = json.loads(raw[s:e])
+            def _clamp01(v: Any) -> float:
+                try:
+                    return max(0.0, min(1.0, float(v)))
+                except (TypeError, ValueError):
+                    return 0.5
             return QualityScores(
-                relevance=float(data.get("relevance", 0.5)),
-                accuracy=float(data.get("accuracy", 0.5)),
-                completeness=float(data.get("completeness", 0.5)),
-                helpfulness=float(data.get("helpfulness", 0.5)),
+                relevance=_clamp01(data.get("relevance", 0.5)),
+                accuracy=_clamp01(data.get("accuracy", 0.5)),
+                completeness=_clamp01(data.get("completeness", 0.5)),
+                helpfulness=_clamp01(data.get("helpfulness", 0.5)),
             )
         except Exception as ex:
             logger.warning(f"LLM Judge 失败: {ex}")
@@ -216,7 +225,8 @@ class EndToEndEvaluator:
         self._orchestrator     = orchestrator
         self._judge            = LLMJudge(client, model)
         self._intent_evaluator = IntentEvaluator(recognizer)
-        self._history:         List[EvalReport] = []
+        from collections import deque
+        self._history:         deque[EvalReport] = deque(maxlen=50)
         self._baseline_path    = pathlib.Path(baseline_path) if baseline_path else None
         self._baseline: Optional[EvalReport] = self._load_baseline()
 
@@ -225,11 +235,14 @@ class EndToEndEvaluator:
         intent_cases: Optional[List[IntentTestCase]] = None,
         dialog_cases: Optional[List[Dict[str, Any]]] = None,
         promote_baseline: Optional[bool] = None,
+        is_full_suite: bool = True,
     ) -> EvalReport:
         results: List[EvalResult] = []
         all_scores: Dict[str, List[float]] = {
             "relevance": [], "accuracy": [], "completeness": [], "helpfulness": [], "score_5": [],
         }
+        judge_failures = 0
+        dialog_total = 0
 
         intent_metrics: Dict[str, Any] = {}
         if intent_cases:
@@ -252,6 +265,10 @@ class EndToEndEvaluator:
                 case_results = await self._evaluate_dialog_case(case, i)
                 results.extend(case_results)
                 for r in case_results:
+                    dialog_total += 1
+                    if r.metadata.get("judge_failed"):
+                        judge_failures += 1
+                        continue
                     for k in all_scores:
                         if k in r.scores:
                             all_scores[k].append(r.scores[k])
@@ -261,6 +278,8 @@ class EndToEndEvaluator:
         }
         if intent_metrics:
             avg_scores["intent_accuracy"] = intent_metrics["accuracy"]
+        if dialog_total > 0 and judge_failures > 0:
+            avg_scores["judge_error_rate"] = round(judge_failures / dialog_total, 4)
 
         passed_count = sum(1 for r in results if r.passed)
         pass_rate    = passed_count / len(results) if results else 0.0
@@ -279,13 +298,13 @@ class EndToEndEvaluator:
         )
         self._history.append(report)
 
-        # 1. 无论是否退化，均按时间戳归档到 history/ 目录保留全量评测轨迹
-        report.history_file = self._archive_report(report)
+        # 1. 无论是否退化，均按时间戳归档到 history/ 目录保留全量评测轨迹（放到线程池防阻塞事件循环）
+        report.history_file = await asyncio.to_thread(self._archive_report, report)
 
-        # 2. 安全基线晋升门控：检测出退化或未达标时不覆写旧 baseline.json，防止污染黄金基线
-        if self._should_promote_baseline(report, promote_baseline):
+        # 2. 安全基线晋升门控：检测出退化、未达标、Judge 大量失败、或仅小样本抽样时不自动覆写旧 baseline.json
+        if self._should_promote_baseline(report, promote_baseline, is_full_suite=is_full_suite):
             report.baseline_updated = True
-            self._save_baseline(report)
+            await asyncio.to_thread(self._save_baseline, report)
         return report
 
     async def _evaluate_dialog_case(self, case: Dict[str, Any], case_idx: int) -> List[EvalResult]:
@@ -380,18 +399,24 @@ class EndToEndEvaluator:
         self,
         report: EvalReport,
         promote_baseline: Optional[bool],
+        *,
+        is_full_suite: bool = True,
     ) -> bool:
         """
         判定是否允许将本次评测报告晋升为新基线：
           - promote_baseline is True  : 人工显式确认覆盖基线
           - promote_baseline is False : 仅试跑回归对比，不改动基线
-          - promote_baseline is None  : 仅在无退化（regressions 为空）且整体通过率达标时才自动晋升
+          - promote_baseline is None  : 仅在全量套件、无退化、无 Judge 大面积失败且通过率达标时自动晋升
         """
         if promote_baseline is True:
             return True
         if promote_baseline is False:
             return False
+        if not is_full_suite and self._baseline is not None:
+            return False
         if report.regressions:
+            return False
+        if report.avg_scores.get("judge_error_rate", 0.0) > 0.2:
             return False
         return report.pass_rate >= self.PASS_THRESHOLD
 
@@ -444,7 +469,7 @@ class EndToEndEvaluator:
 
     @property
     def history(self) -> List[EvalReport]:
-        return self._history
+        return list(self._history)
 
     def _load_baseline(self) -> Optional[EvalReport]:
         if not self._baseline_path or not self._baseline_path.exists():
@@ -460,11 +485,14 @@ class EndToEndEvaluator:
         if not self._baseline_path:
             return
         try:
+            import os, uuid
             self._baseline_path.parent.mkdir(parents=True, exist_ok=True)
-            self._baseline_path.write_text(
+            tmp_path = self._baseline_path.with_name(f".{self._baseline_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp_path.write_text(
                 json.dumps(asdict(report), ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp_path, self._baseline_path)
             self._baseline = report
         except Exception as ex:
             logger.warning(f"保存评测基线失败: {ex}")

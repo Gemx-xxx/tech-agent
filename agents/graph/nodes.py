@@ -63,6 +63,17 @@ def _spawn_background(coro: Any, label: str) -> None:
     task.add_done_callback(_done)
 
 
+async def drain_background_tasks(timeout: float = 5.0) -> None:
+    """在服务优雅关闭前排空所有托管中的后台任务（画像更新/Bad Case 落盘），防止关闭 Redis 后报错。"""
+    pending = [t for t in list(_BACKGROUND_TASKS) if not t.done()]
+    if not pending:
+        return
+    try:
+        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("关闭时仍有 %d 个后台任务未在 %.1fs 内完成", len(pending), timeout)
+
+
 # ── 意图门控分层 RAG 辅助函数（从 api/main.py 沉淀至图节点，原入口保持兼容导出）──
 
 def preferred_knowledge_layer(intent: Any = None) -> Optional[str]:
@@ -640,6 +651,18 @@ def make_router_node(
     """三层路由节点：意图映射 + 领域打分 + Monitor 性能降权 + 复合协作检测。"""
 
     async def router_node(state: ZhiLuGraphState) -> Dict[str, Any]:
+        # 若人工审批已作出重定向决策，Reflexion 重试时必须沿用审核结果，防止被重算回 escalation 触发二次挂起
+        prior_decision = state.get("human_approval_decision")
+        prior_redirect = state.get("approval_redirect_agent")
+        if prior_decision and prior_redirect:
+            return {
+                "primary_agent": str(prior_redirect),
+                "supporting_agents": [],
+                "routing_reason": f"沿用人工审批决策（redirect={prior_redirect}）",
+                "routing_confidence": 1.0,
+                "graph_trace": [f"router({prior_redirect}:approval_locked)"],
+            }
+
         req = state_to_request(state, request_cls)
         decision = orchestrator._route_decision(req)
 
@@ -807,13 +830,14 @@ def make_wave_gate_node() -> Callable[[ZhiLuGraphState], Any]:
             for r in responses
             if r.get("task_id") or r.get("agent_type")
         }
-        completed_outputs: Dict[str, Tuple[str, str]] = {}
+        completed_outputs: Dict[str, Tuple[str, str, bool]] = {}
         for r in responses:
             tid = str(r.get("task_id") or r.get("agent_type") or "")
             if tid:
                 completed_outputs[tid] = (
                     str(r.get("agent_type", "specialist")),
                     str(r.get("content", "")).strip(),
+                    bool(r.get("success", True)),
                 )
 
         ready_next, _ = partition_wave_tasks(subtasks, completed_ids)
@@ -828,11 +852,16 @@ def make_wave_gate_node() -> Callable[[ZhiLuGraphState], Any]:
             dep_blocks: List[str] = []
             for dep_id in task.get("depends_on") or []:
                 dep_info = completed_outputs.get(str(dep_id))
-                if dep_info and dep_info[1]:
-                    dep_agent, dep_content = dep_info
-                    dep_blocks.append(
-                        f"[前置专家分析结论（{dep_agent} / {dep_id}）]\n{dep_content[:1200]}"
-                    )
+                if dep_info:
+                    dep_agent, dep_content, dep_ok = dep_info
+                    if dep_ok and dep_content:
+                        dep_blocks.append(
+                            f"[前置专家分析结论（{dep_agent} / {dep_id}）]\n{dep_content[:1200]}"
+                        )
+                    elif not dep_ok:
+                        dep_blocks.append(
+                            f"[前置模块提示（{dep_agent} / {dep_id}）] 前置分析模块暂不可用，请基于学生原始问题直接独立完成本阶段指导。"
+                        )
             enriched = dict(task)
             enriched["upstream_context"] = "\n\n".join(dep_blocks)
             enriched_wave2.append(enriched)

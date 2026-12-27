@@ -13,6 +13,8 @@
     → LLM-as-Judge 120 条教育评测集回归闭环
 """
 import asyncio
+from dataclasses import asdict
+import hmac
 import json
 import logging
 import os
@@ -20,7 +22,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 _ROOT = str(pathlib.Path(__file__).parent.parent.resolve())
 if _ROOT not in sys.path:
@@ -28,14 +30,16 @@ if _ROOT not in sys.path:
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, Security, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.security import APIKeyHeader
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from agents.graph.nodes import (
     build_knowledge_context as _graph_build_knowledge_context,
+    drain_background_tasks as _drain_background_tasks,
     preferred_knowledge_layer as _preferred_knowledge_layer,
     should_use_knowledge as _should_use_knowledge,
 )
@@ -64,6 +68,58 @@ _tool_manager      = None
 _monitor           = None
 _evaluator         = None
 _skill_manager     = None
+_embedding_service = None
+_knowledge_base    = None
+
+# ── FastAPI 原生双级 API Key RBAC 鉴权（生产配密钥强制拦截，本地未配自动开发放行）──
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def _configured_auth_keys() -> tuple[str, str]:
+    student_key = os.getenv("ZHILU_API_KEY", "").strip()
+    admin_key = os.getenv("ZHILU_ADMIN_KEY", "").strip()
+    return student_key, admin_key
+
+
+def require_student_auth(api_key: Optional[str] = Security(_api_key_header)) -> str:
+    """普通对话/检索接口鉴权：当配置 ZHILU_API_KEY 或 ZHILU_ADMIN_KEY 时强制校验。"""
+    student_key, admin_key = _configured_auth_keys()
+    if not student_key and not admin_key:
+        return "dev_admin"
+    if not api_key:
+        raise HTTPException(401, "缺少 X-API-Key 认证请求头")
+    if admin_key and hmac.compare_digest(api_key, admin_key):
+        return "admin"
+    if student_key and hmac.compare_digest(api_key, student_key):
+        return "student"
+    raise HTTPException(403, "无效的 X-API-Key")
+
+
+def require_admin_auth(api_key: Optional[str] = Security(_api_key_header)) -> str:
+    """高危管理/评测/知识库写入/审核接口鉴权：配置 ZHILU_ADMIN_KEY 时仅管理员可访问。"""
+    student_key, admin_key = _configured_auth_keys()
+    if not admin_key and not student_key:
+        return "dev_admin"
+    if not api_key:
+        raise HTTPException(401, "缺少管理员 X-API-Key 认证请求头")
+    if admin_key:
+        if hmac.compare_digest(api_key, admin_key):
+            return "admin"
+        raise HTTPException(403, "需要管理员权限（ZHILU_ADMIN_KEY）")
+    if student_key and hmac.compare_digest(api_key, student_key):
+        return "admin"
+    raise HTTPException(403, "无效的 X-API-Key")
+
+
+def _resolve_kb() -> Any:
+    """优先从 app.state / _knowledge_base 获取知识库实例，兼容单测直接注入 _tool_manager。"""
+    kb = getattr(app.state, "kb", None) or _knowledge_base
+    if kb is not None:
+        return kb
+    tool = _tool_manager._tools.get("knowledge_search") if _tool_manager else None
+    if tool is not None and hasattr(tool.handler, "__self__"):
+        return tool.handler.__self__
+    return None
 
 
 def _anthropic_cfg() -> Dict[str, Any]:
@@ -82,9 +138,15 @@ def _anthropic_cfg() -> Dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _orchestrator, _memory, _reflection_memory, _bad_case_store, _tool_manager, _monitor, _evaluator, _skill_manager
+    global _orchestrator, _memory, _reflection_memory, _bad_case_store, _tool_manager, _monitor, _evaluator, _skill_manager, _embedding_service, _knowledge_base
 
     print(BANNER, flush=True)
+
+    student_key, admin_key = _configured_auth_keys()
+    if not student_key and not admin_key:
+        logger.warning(
+            "未配置 ZHILU_API_KEY / ZHILU_ADMIN_KEY，当前处于本地开发免鉴权模式；生产上线前请务必在 .env 中配置双级密钥"
+        )
 
     from agents.agent_orchestrator import AgentOrchestrator
     from core.embedding import EmbeddingService
@@ -99,7 +161,8 @@ async def lifespan(app: FastAPI):
     cfg = _anthropic_cfg()
     logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
 
-    embedding_service = EmbeddingService()
+    _embedding_service = EmbeddingService()
+    embedding_service = _embedding_service
     logger.info("Embedding 服务已就绪: %s", embedding_service.info())
 
     milvus_uri = os.getenv("MILVUS_URI", "http://milvus:19530")
@@ -149,12 +212,15 @@ async def lifespan(app: FastAPI):
         base_url=cfg.get("base_url"),
         model=cfg["model"],
     )
-    kb = KnowledgeBase(
+    kb = await asyncio.to_thread(
+        KnowledgeBase,
         milvus_uri=milvus_uri,
         milvus_token=milvus_token,
         milvus_db=milvus_db,
         embedding_service=embedding_service,
     )
+    _knowledge_base = kb
+    app.state.kb = kb
     logger.info(
         f"教育分层知识库已加载 ({kb.backend_info()['backend']}): 总计 {await kb.doc_count_async()} 个片段，分层分布={await kb.layer_stats_async()}"
     )
@@ -217,8 +283,16 @@ async def lifespan(app: FastAPI):
     yield
 
     await _monitor.stop()
+    # 先排空托管后台异步任务（画像更新/Bad Case 落盘），再关闭 Redis/HTTP 连接防断连报错
+    await _drain_background_tasks(timeout=5.0)
     if _memory is not None:
         await _memory.close()
+    if _embedding_service is not None:
+        await _embedding_service.aclose()
+    if _orchestrator is not None and getattr(_orchestrator, "_intent_recognizer", None) is not None:
+        aclose_fn = getattr(_orchestrator._intent_recognizer, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
     logger.info("知路教育辅导平台已关闭")
 
 
@@ -226,14 +300,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="知路 Agent 教育辅导平台",
     description="面向在线教育场景的多 Agent 智能辅导系统（知识点答疑 / 作业辅导 / 学习计划 / 考试咨询 / 课程推荐）",
-    version="3.0.0",
+    version="3.1.0",
     lifespan=lifespan,
     docs_url="/docs",
 )
 
+_raw_cors = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _raw_cors.split(",") if o.strip()] if _raw_cors else ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -241,18 +318,18 @@ app.add_middleware(
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
-    message: str
-    user_id: str = "student_01"
-    conv_id: Optional[str] = None
+    message: str = Field(..., min_length=1, max_length=8000)
+    user_id: str = Field(default="student_01", min_length=1, max_length=128)
+    conv_id: Optional[str] = Field(default=None, max_length=128)
     require_human_approval: bool = False
-    thread_id: Optional[str] = None
+    thread_id: Optional[str] = Field(default=None, max_length=256)
 
 
 class ChatResumeRequest(BaseModel):
-    thread_id: str
+    thread_id: str = Field(..., min_length=1, max_length=256)
     approved: bool = True
-    note: str = ""
-    redirect_agent: Optional[str] = None
+    note: str = Field(default="", max_length=1000)
+    redirect_agent: Optional[str] = Field(default=None, max_length=64)
 
 
 class ChatResponse(BaseModel):
@@ -304,7 +381,7 @@ class FeedbackRequest(BaseModel):
 
 
 class BadCaseVerifyRequest(BaseModel):
-    status:          str = "verified"  # verified | fixed | dismissed
+    status:          Literal["pending", "verified", "fixed", "dismissed"] = "verified"
     expected_intent: Optional[str] = None
     lesson:          Optional[str] = None
     promote_lesson:  bool = True
@@ -336,7 +413,7 @@ async def health():
 
 
 @app.get("/graph/mermaid", tags=["LangGraph"])
-async def graph_mermaid():
+async def graph_mermaid(_role: str = Depends(require_student_auth)):
     """导出当前 LangGraph 多 Agent 编排状态图拓扑（Mermaid 格式）。"""
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
@@ -348,12 +425,11 @@ async def graph_mermaid():
 
 
 @app.post("/feedback", tags=["Reflexion & BadCase"])
-async def submit_feedback(body: FeedbackRequest):
+async def submit_feedback(body: FeedbackRequest, role: str = Depends(require_student_auth)):
     """
     用户显式反馈入口（点踩 / 纠偏）：
       - 负反馈（helpful=False）：自动关联 Tool Trace 快照并记录为 P0 Bad Case；
-      - 若附带 expected_intent，同步调用 IntentRecognizer.learn() 在线纠正意图模板；
-      - 若附带人工确认的 lesson，可写入 ReflectionMemory。
+      - 仅管理员（或未配密钥的本地开发模式）可直接触发 IntentRecognizer.learn() 修改全局意图模板，防止普通用户投毒。
     """
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
@@ -361,7 +437,7 @@ async def submit_feedback(body: FeedbackRequest):
     trace = _orchestrator.get_tool_trace(body.request_id) if body.request_id else None
     primary_agent = body.primary_agent or (trace.get("primary_agent") if trace else None) or "general"
     learned_intent = False
-    if body.expected_intent:
+    if body.expected_intent and role in ("admin", "dev_admin"):
         from core.intent_recognizer import IntentCategory
 
         try:
@@ -415,7 +491,8 @@ async def list_bad_cases(
     priority: Optional[str] = None,
     status: Optional[str] = None,
     failure_reason: Optional[str] = None,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
+    _role: str = Depends(require_admin_auth),
 ):
     """查询收集到的 Bad Case 草稿/回归池与按原因聚合统计。"""
     store = _bad_case_store or (getattr(_orchestrator, "_bad_case_store", None) if _orchestrator else None)
@@ -433,17 +510,21 @@ async def list_bad_cases(
 
 
 @app.post("/bad-cases/{case_id}/verify", tags=["Reflexion & BadCase"])
-async def verify_bad_case(case_id: str, body: BadCaseVerifyRequest):
+async def verify_bad_case(
+    case_id: str,
+    body: BadCaseVerifyRequest,
+    _role: str = Depends(require_admin_auth),
+):
     """
     教研/开发审核单条 Bad Case：
-      - 更新审核状态（verified / fixed / dismissed）与期望意图；
-      - 可选将审核通过的 lesson 晋升写入 ReflectionMemory（verified=True），供未来对话召回避坑。
+      - 更新审核状态（verified / fixed / dismissed）与期望意图（异步非阻塞写盘）；
+      - 可选将审核通过的 lesson 晋升写入 ReflectionMemory（verified=True），并返回完整更新后 record。
     """
     store = _bad_case_store or (getattr(_orchestrator, "_bad_case_store", None) if _orchestrator else None)
     if store is None:
         raise HTTPException(503, "BadCaseStore 未初始化")
 
-    rec = store.verify_case(
+    rec = await store.verify_case_async(
         case_id,
         status=body.status,
         expected_intent=body.expected_intent,
@@ -490,35 +571,50 @@ async def verify_bad_case(case_id: str, body: BadCaseVerifyRequest):
         "learned_intent": learned_intent,
         "promoted_lesson_id": promoted_lesson_id,
         "lesson": rec.lesson,
+        "record": asdict(rec),
     }
 
 
 @app.get("/reflections", tags=["Reflexion & BadCase"])
-async def list_reflections(agent_type: Optional[str] = None, limit: int = 50):
-    """查询跨会话 Reflexion 反思经验库（Milvus / 内存降级）中的已验证避坑教训。"""
+async def list_reflections(
+    agent_type: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    _role: str = Depends(require_admin_auth),
+):
+    """查询跨会话 Reflexion 反思经验库（异步放线程池执行，避免阻塞事件循环）。"""
     reflection_mem = _reflection_memory or (
         getattr(_orchestrator, "_reflection_memory", None) if _orchestrator else None
     )
     if reflection_mem is None:
         raise HTTPException(503, "ReflectionMemory 未初始化")
+    backend_info = (
+        await reflection_mem.backend_info_async()
+        if hasattr(reflection_mem, "backend_info_async")
+        else await asyncio.to_thread(reflection_mem.backend_info)
+    )
+    items = (
+        await reflection_mem.list_lessons_async(agent_type=agent_type, limit=limit)
+        if hasattr(reflection_mem, "list_lessons_async")
+        else await asyncio.to_thread(reflection_mem.list_lessons, agent_type, limit)
+    )
     return {
-        "backend": reflection_mem.backend_info(),
-        "items": reflection_mem.list_lessons(agent_type=agent_type, limit=limit),
+        "backend": backend_info,
+        "items": items,
     }
 
 
 @app.get("/skills", tags=["Skills"])
-async def skills_summary():
+async def skills_summary(_role: str = Depends(require_student_auth)):
     if _skill_manager is None:
         raise HTTPException(503, "Skills 未初始化")
     return _skill_manager.summary()
 
 
 @app.post("/skills/reload", tags=["Skills"])
-async def reload_skills():
+async def reload_skills(_role: str = Depends(require_admin_auth)):
     if _skill_manager is None:
         raise HTTPException(503, "Skills 未初始化")
-    _skill_manager.reload()
+    await asyncio.to_thread(_skill_manager.reload)
     if _orchestrator is not None:
         _orchestrator.set_skill_manager(_skill_manager)
     return _skill_manager.summary()
@@ -560,7 +656,7 @@ def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, _role: str = Depends(require_student_auth)):
     """
     教育辅导主对话接口（LangGraph 全链路状态图）：
       memory_read → intent → rag → router → 7 大专职 Agent / human_approval(interrupt) → composer → memory_write
@@ -580,11 +676,13 @@ async def chat(req: ChatRequest):
     )
 
     result = await _orchestrator.run(orch_req, use_memory=True, use_rag=True)
+    if _monitor is not None:
+        _monitor.record_request(result.agent_type.value, result.latency_ms)
     return _result_to_chat_response(conv_id, result)
 
 
 @app.post("/chat/resume", response_model=ChatResponse, tags=["LangGraph"])
-async def chat_resume(body: ChatResumeRequest):
+async def chat_resume(body: ChatResumeRequest, _role: str = Depends(require_admin_auth)):
     """恢复被 LangGraph human_approval(interrupt) 暂停的人工升级审批检查点。"""
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
@@ -602,8 +700,12 @@ async def chat_resume(body: ChatResumeRequest):
 
 
 @app.post("/chat/stream", tags=["LangGraph"])
-async def chat_stream(req: ChatRequest):
-    """基于 LangGraph astream(updates) 的 SSE 节点进度与最终回复流式接口。"""
+async def chat_stream(
+    req: ChatRequest,
+    request: Request,
+    _role: str = Depends(require_student_auth),
+):
+    """基于 LangGraph astream(updates) 的 SSE 节点进度与最终回复流式接口（含断连检测与流中错误帧）。"""
     if _orchestrator is None or _memory is None:
         raise HTTPException(503, "服务未就绪")
 
@@ -619,15 +721,36 @@ async def chat_stream(req: ChatRequest):
     )
 
     async def event_generator():
-        async for evt in _orchestrator.astream_events(orch_req, use_memory=True, use_rag=True):
-            if evt.get("event") == "final":
-                chat_resp = _result_to_chat_response(conv_id, evt["result"])
-                payload = {"event": "final", "data": chat_resp.model_dump()}
-            else:
-                payload = evt
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        try:
+            async for evt in _orchestrator.astream_events(orch_req, use_memory=True, use_rag=True):
+                if await request.is_disconnected():
+                    logger.info("SSE 客户端已断开连接，终止流式推送: conv_id=%s", conv_id)
+                    break
+                if evt.get("event") == "final":
+                    chat_resp = _result_to_chat_response(conv_id, evt["result"])
+                    if _monitor is not None:
+                        _monitor.record_request(chat_resp.agent_type, chat_resp.latency_ms)
+                    payload = {"event": "final", "data": chat_resp.model_dump()}
+                else:
+                    payload = evt
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        except asyncio.CancelledError:
+            logger.info("SSE 流式任务已取消: conv_id=%s", conv_id)
+            raise
+        except Exception as ex:
+            logger.exception("SSE 流式推送异常: %s", ex)
+            err_payload = {"event": "error", "message": str(ex)}
+            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 async def _build_knowledge_context(
@@ -649,14 +772,14 @@ async def _build_knowledge_context(
 
 
 @app.get("/monitor")
-async def monitor_summary():
+async def monitor_summary(_role: str = Depends(require_admin_auth)):
     if _monitor is None:
         raise HTTPException(503, "服务未就绪")
     return _monitor.summary()
 
 
 @app.get("/trace/tool/{request_id}", response_model=ToolTraceResponse)
-async def get_tool_trace(request_id: str):
+async def get_tool_trace(request_id: str, _role: str = Depends(require_admin_auth)):
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
     trace = _orchestrator.get_tool_trace(request_id)
@@ -668,23 +791,27 @@ async def get_tool_trace(request_id: str):
 
 
 @app.get("/trace/tools", response_model=RecentToolTracesResponse)
-async def list_recent_tool_traces(limit: int = 20):
+async def list_recent_tool_traces(
+    limit: int = Query(default=20, ge=1, le=200),
+    _role: str = Depends(require_admin_auth),
+):
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
     return RecentToolTracesResponse(items=_orchestrator.get_recent_tool_traces(limit=limit))
 
 
 @app.get("/metrics")
-async def prometheus_metrics():
+async def prometheus_metrics(_role: str = Depends(require_admin_auth)):
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/search")
 async def search(
-    query: str,
-    top_k: int = 5,
+    query: str = Query(..., min_length=1, max_length=1000),
+    top_k: int = Query(default=5, ge=1, le=20),
     layer: Optional[str] = None,
     subject: Optional[str] = None,
+    _role: str = Depends(require_student_auth),
 ):
     """教育 RAG 检索接口：查询改写 → 分层多路混合召回 → LLM 重排 → Top-K。"""
     if _tool_manager is None:
@@ -743,12 +870,22 @@ class EvalRunInput(BaseModel):
     )
 
 
+_ALLOWED_UPLOAD_EXTS = {".txt", ".md", ".markdown", ".json"}
+_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_MAX_UPLOAD_DOCS = 500
+_DOC_LIST_ADAPTER = TypeAdapter(List[DocInput])
+
+
 @app.post("/knowledge/add", tags=["知识库"])
-async def add_knowledge(body: BatchDocInput):
-    tool = _tool_manager._tools.get("knowledge_search") if _tool_manager else None
-    if tool is None:
+async def add_knowledge(
+    body: BatchDocInput,
+    _role: str = Depends(require_admin_auth),
+):
+    kb = _resolve_kb()
+    if kb is None:
         raise HTTPException(503, "知识库未初始化")
-    kb = tool.handler.__self__
+    if len(body.documents) > _MAX_UPLOAD_DOCS:
+        raise HTTPException(400, f"单次最多导入 {_MAX_UPLOAD_DOCS} 条文档")
     count = await kb.add_documents_async([
         {"title": d.title, "content": d.content, "layer": d.layer, "subject": d.subject}
         for d in body.documents
@@ -768,31 +905,55 @@ async def upload_knowledge(
     file: UploadFile = File(...),
     layer: str = "textbook",
     subject: str = "通用",
+    _role: str = Depends(require_admin_auth),
 ):
-    tool = _tool_manager._tools.get("knowledge_search") if _tool_manager else None
-    if tool is None:
+    kb = _resolve_kb()
+    if kb is None:
         raise HTTPException(503, "知识库未初始化")
-    kb = tool.handler.__self__
 
-    content = await file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(413, "文件大小超过 10MB 限制")
+    filename = os.path.basename(file.filename or "unknown.txt")
+    ext = pathlib.Path(filename).suffix.lower()
+    if ext not in _ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(400, f"仅支持 {', '.join(sorted(_ALLOWED_UPLOAD_EXTS))} 格式文件")
+
+    # 分块流式读取，一旦超 10MB 立即拒绝，防止整文件读入内存导致 OOM
+    chunks: List[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "文件大小超过 10MB 限制")
+        chunks.append(chunk)
+    content = b"".join(chunks)
 
     text = content.decode("utf-8", errors="ignore")
-    filename = file.filename or "unknown"
 
-    if filename.endswith(".json"):
+    if ext == ".json":
         import json as _json
         try:
-            docs = _json.loads(text)
-            if not isinstance(docs, list):
-                raise HTTPException(400, "JSON 文件应为数组格式: [{title, content, layer?, subject?}, ...]")
-            for doc in docs:
-                if isinstance(doc, dict):
-                    doc.setdefault("layer", layer)
-                    doc.setdefault("subject", subject)
+            raw_docs = _json.loads(text)
         except _json.JSONDecodeError as e:
             raise HTTPException(400, f"JSON 解析失败: {e}")
+        if not isinstance(raw_docs, list):
+            raise HTTPException(400, "JSON 文件应为数组格式: [{title, content, layer?, subject?}, ...]")
+        if len(raw_docs) > _MAX_UPLOAD_DOCS:
+            raise HTTPException(400, f"单次 JSON 上传最多包含 {_MAX_UPLOAD_DOCS} 条文档")
+        try:
+            validated_docs = _DOC_LIST_ADAPTER.validate_python(raw_docs)
+        except ValidationError as ve:
+            raise HTTPException(400, f"JSON 文档字段校验失败: {ve.errors()[0].get('msg', '格式非法')}")
+        docs = [
+            {
+                "title": d.title,
+                "content": d.content,
+                "layer": d.layer or layer,
+                "subject": d.subject or subject,
+            }
+            for d in validated_docs
+        ]
     else:
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
         docs = [{"title": title, "content": text, "layer": layer, "subject": subject}]
@@ -809,11 +970,10 @@ async def upload_knowledge(
 
 
 @app.get("/knowledge/stats", tags=["知识库"])
-async def knowledge_stats():
-    tool = _tool_manager._tools.get("knowledge_search") if _tool_manager else None
-    if tool is None:
+async def knowledge_stats(_role: str = Depends(require_student_auth)):
+    kb = _resolve_kb()
+    if kb is None:
         raise HTTPException(503, "知识库未初始化")
-    kb = tool.handler.__self__
     return {
         "total_chunks": await kb.doc_count_async(),
         "layers": await kb.layer_stats_async(),
@@ -822,7 +982,10 @@ async def knowledge_stats():
 
 
 @app.post("/eval/run")
-async def run_eval(body: Optional[EvalRunInput] = None):
+async def run_eval(
+    body: Optional[EvalRunInput] = None,
+    _role: str = Depends(require_admin_auth),
+):
     """运行教育评测集（内置 120 条用例，支持 sample_size 快速抽检），返回 LLM-as-Judge 评测报告与基线回归检测。"""
     if _evaluator is None:
         raise HTTPException(503, "服务未就绪")
@@ -845,7 +1008,9 @@ async def run_eval(body: Optional[EvalRunInput] = None):
     else:
         dialog_cases = list(DEFAULT_DIALOG_CASES)
 
-    if body and body.sample_size and body.sample_size > 0:
+    is_sampled = bool(body and body.sample_size and body.sample_size > 0)
+    if is_sampled:
+        assert body is not None and body.sample_size is not None
         n_dialog = max(1, min(len(dialog_cases), body.sample_size // 4 or 1))
         n_intent = max(1, min(len(intent_cases), body.sample_size - n_dialog))
         intent_cases = intent_cases[:n_intent]
@@ -855,6 +1020,7 @@ async def run_eval(body: Optional[EvalRunInput] = None):
         intent_cases=intent_cases,
         dialog_cases=dialog_cases,
         promote_baseline=body.promote_baseline if body else None,
+        is_full_suite=not is_sampled,
     )
     return {
         "dataset_size":     len(DEFAULT_INTENT_CASES) + len(DEFAULT_DIALOG_CASES),
@@ -880,11 +1046,11 @@ async def run_eval(body: Optional[EvalRunInput] = None):
 
 
 @app.post("/eval/baseline/promote", tags=["评测与基线"])
-async def promote_eval_baseline():
+async def promote_eval_baseline(_role: str = Depends(require_admin_auth)):
     """人工确认后，将最近一次评测报告显式晋升归档为新基线（baseline.json）。"""
     if _evaluator is None:
         raise HTTPException(503, "服务未就绪")
-    report = _evaluator.promote_latest_as_baseline()
+    report = await asyncio.to_thread(_evaluator.promote_latest_as_baseline)
     if report is None:
         raise HTTPException(400, "暂无可晋升的评测记录，请先调用 POST /eval/run")
     return {
@@ -936,7 +1102,7 @@ async def _cli():
 
     while True:
         try:
-            msg = input("学生: ").strip()
+            msg = (await asyncio.to_thread(input, "学生: ")).strip()
         except (EOFError, KeyboardInterrupt):
             print("\n祝学习进步，再见！")
             break

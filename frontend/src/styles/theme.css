@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap");
+/* 使用本地系统与开发字体栈，避免阻塞式外链 Google Fonts 导致国内网络首屏卡顿 */
 
 :root {
   --bg-void: #050814;
@@ -96,7 +96,6 @@ body,
   position: relative;
   transform-style: preserve-3d;
   transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.25s ease, box-shadow 0.25s ease;
-  will-change: transform;
   overflow: hidden;
 }
 
@@ -115,6 +114,7 @@ body,
 }
 
 .tilt-card:hover {
+  will-change: transform;
   border-color: rgba(56, 189, 248, 0.42);
   box-shadow:
     0 24px 48px rgba(3, 8, 28, 0.65),
@@ -399,10 +399,12 @@ select.input-glass option {
   gap: 16px;
 }
 
-/* 3D HUD Label inside Stage */
+/* 3D HUD Label inside Stage (GPU-composited via translate3d, zero layout thrash) */
 .hud-node-tag {
   position: absolute;
-  transform: translate(-50%, -50%);
+  left: 0;
+  top: 0;
+  transform: translate3d(-9999px, -9999px, 0);
   pointer-events: none;
   padding: 5px 10px;
   border-radius: 10px;
@@ -411,7 +413,14 @@ select.input-glass option {
   border: 1px solid rgba(148, 163, 184, 0.25);
   font-size: 11.5px;
   white-space: nowrap;
-  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.btn-primary:focus-visible,
+.btn-ghost:focus-visible,
+.nav-tab:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
 }
 
 .hud-node-tag.active {
