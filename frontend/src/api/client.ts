@@ -22,6 +22,7 @@ import type {
   ReflectionsListResponse,
   SearchResponse,
   SkillsResponse,
+  TaskStateResponse,
   ToolTraceResponse,
 } from "../types/echomind";
 
@@ -219,6 +220,26 @@ export const echoMindApi = {
     }
     return finalResponse;
   },
+
+  // ── 2b. 第二层：跨轮结构化任务状态（Task State）───────────────────────────
+  getTaskState: (
+    baseUrl: string,
+    convId: string,
+    userId = "student_01",
+    signal?: AbortSignal
+  ) =>
+    requestJson<TaskStateResponse>(
+      baseUrl,
+      `/task-state/${encodeURIComponent(convId)}?user_id=${encodeURIComponent(userId)}`,
+      { signal }
+    ),
+
+  resetTaskState: (baseUrl: string, convId: string, userId = "student_01") =>
+    requestJson<{ user_id: string; conv_id: string; cleared: boolean }>(
+      baseUrl,
+      `/task-state/${encodeURIComponent(convId)}?user_id=${encodeURIComponent(userId)}`,
+      { method: "DELETE" }
+    ),
 
   // ── 3. Reflexion 反馈、Bad Case 审核与反思经验库 ──────────────────────────
   submitFeedback: (baseUrl: string, body: FeedbackRequest) =>

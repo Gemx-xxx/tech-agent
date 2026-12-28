@@ -245,6 +245,8 @@ def state_to_request(state: Dict[str, Any], request_cls: type) -> Any:
         user_id=state.get("user_id", "student_01"),
         conv_id=state.get("conv_id", ""),
         context=full_ctx,
+        task_state=dict(state.get("task_state") or {}),
+        task_state_text=str(state.get("task_state_text") or ""),
         history=state.get("history") or None,
         entities=dict(state.get("entities") or {}),
         intent=parse_intent(state.get("intent")),
@@ -375,17 +377,30 @@ def make_memory_read_node(
                 query=state.get("message", ""),
             )
             mem_text = mem_ctx.to_prompt_text()
+            task_state_dict = dict(getattr(mem_ctx, "task_state", None) or {})
+            task_state_text = (
+                mem_ctx.to_task_state_text()
+                if hasattr(mem_ctx, "to_task_state_text")
+                else ""
+            )
             history = state.get("history")
             if not history and mem_ctx.recent_messages:
                 history = [
                     {"role": m.role.value, "content": m.content}
                     for m in mem_ctx.recent_messages[-5:]
                 ]
+            trace_label = (
+                "memory_read(task_state)"
+                if task_state_text
+                else "memory_read"
+            )
             return {
                 "memory_context": mem_text,
+                "task_state": task_state_dict,
+                "task_state_text": task_state_text,
                 "history": history or [],
                 "full_context": _merge_context_parts(mem_text, base_context),
-                "graph_trace": ["memory_read"],
+                "graph_trace": [trace_label],
             }
         except Exception as ex:
             logger.warning("memory_read 节点失败，继续执行主流程: %s", ex)
@@ -1386,17 +1401,59 @@ def make_memory_write_node(
     async def memory_write_node(state: ZhiLuGraphState) -> Dict[str, Any]:
         traces: List[str] = []
 
-        # 1. 常规三层对话记忆写回
+        # 1. 常规三层对话记忆写回 + 第二层跨轮任务状态同步与异步精炼
         memory = get_memory_manager()
+        updated_task_state: Dict[str, Any] = dict(state.get("task_state") or {})
         if memory is None or state.get("skip_memory_write"):
             traces.append("memory_write(skipped)")
         else:
             try:
                 user_id = state["user_id"]
                 conv_id = state["conv_id"]
-                await memory.add_message(user_id, conv_id, MsgRole.USER, state.get("message", ""))
-                await memory.add_message(user_id, conv_id, MsgRole.ASSISTANT, state.get("final_response", ""))
+                user_msg = state.get("message", "")
+                final_reply = state.get("final_response", "")
+                await memory.add_message(user_id, conv_id, MsgRole.USER, user_msg)
+                await memory.add_message(user_id, conv_id, MsgRole.ASSISTANT, final_reply)
                 _spawn_background(memory.update_profile(user_id, conv_id), label="update_profile")
+
+                # 第二层任务状态：0 Token 同步快路径更新（递增 version），再无锁后台异步精炼（CAS 校验防僵尸复活）
+                sync_fn = getattr(memory, "sync_task_state_deterministic", None)
+                needs_clarif = bool(state.get("needs_clarification", False))
+                sec_blocked = bool(state.get("security_blocked", False))
+                primary_ag = state.get("primary_agent") or "general"
+                if callable(sync_fn):
+                    updated_task_state = await sync_fn(
+                        user_id=user_id,
+                        conv_id=conv_id,
+                        message=user_msg,
+                        assistant_reply=final_reply,
+                        intent=state.get("intent"),
+                        primary_agent=primary_ag,
+                        entities=dict(state.get("entities") or {}),
+                        subtasks=list(state.get("subtasks") or []),
+                        tools_used=list(state.get("tools_used") or []),
+                        security_blocked=sec_blocked,
+                        needs_clarification=needs_clarif,
+                    )
+                    if updated_task_state:
+                        traces.append("task_state_updated")
+                refine_fn = getattr(memory, "refine_task_state_with_llm", None)
+                if callable(refine_fn) and updated_task_state:
+                    _spawn_background(
+                        refine_fn(
+                            user_id=user_id,
+                            conv_id=conv_id,
+                            message=user_msg,
+                            assistant_reply=final_reply,
+                            intent=state.get("intent"),
+                            primary_agent=primary_ag,
+                            security_blocked=sec_blocked,
+                            needs_clarification=needs_clarif,
+                            expected_version=updated_task_state.get("version"),
+                        ),
+                        label="refine_task_state",
+                    )
+
                 traces.append("memory_write")
             except Exception as ex:
                 logger.warning("memory_write 节点失败，忽略不影响回复: %s", ex)
@@ -1481,6 +1538,9 @@ def make_memory_write_node(
                     except Exception as ex:
                         logger.warning("记录 P0 Bad Case 失败: %s", ex)
 
-        return {"graph_trace": traces}
+        return {
+            "task_state": updated_task_state,
+            "graph_trace": traces,
+        }
 
     return memory_write_node

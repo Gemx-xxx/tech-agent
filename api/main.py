@@ -30,7 +30,7 @@ if _ROOT not in sys.path:
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, Security, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Path, Query, Request, Response, Security, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader
@@ -363,6 +363,7 @@ class ChatResponse(BaseModel):
     security_blocked:        bool = False
     security_block_category: str = ""
     decomposed_subtasks:     List[Dict[str, Any]] = Field(default_factory=list)
+    task_state:              Optional[Dict[str, Any]] = None
 
 
 class FeedbackRequest(BaseModel):
@@ -652,7 +653,48 @@ def _result_to_chat_response(conv_id: str, result: Any) -> ChatResponse:
         security_blocked=result.security_blocked,
         security_block_category=result.security_block_category,
         decomposed_subtasks=result.decomposed_subtasks,
+        task_state=result.task_state or None,
     )
+
+
+_SAFE_ID_PATTERN = r"^[A-Za-z0-9_.\-]+$"
+
+
+@app.get("/task-state/{conv_id}", tags=["Task State"])
+async def get_session_task_state(
+    conv_id: str = Path(..., min_length=1, max_length=128, pattern=_SAFE_ID_PATTERN),
+    user_id: str = Query(default="student_01", min_length=1, max_length=128, pattern=_SAFE_ID_PATTERN),
+    _role: str = Depends(require_student_auth),
+):
+    """确定性直读指定会话的跨轮结构化任务状态（Context Engineering 第二层）。"""
+    if _memory is None:
+        raise HTTPException(503, "记忆服务未就绪")
+    state = await _memory.get_task_state(user_id, conv_id)
+    return {
+        "user_id": user_id,
+        "conv_id": conv_id,
+        "found": bool(state),
+        "task_state": state or None,
+    }
+
+
+@app.delete("/task-state/{conv_id}", tags=["Task State"])
+async def reset_session_task_state(
+    conv_id: str = Path(..., min_length=1, max_length=128, pattern=_SAFE_ID_PATTERN),
+    user_id: str = Query(default="student_01", min_length=1, max_length=128, pattern=_SAFE_ID_PATTERN),
+    _role: str = Depends(require_student_auth),
+):
+    """手动清空/重置指定会话的跨轮任务状态（开启新学习目标；Redis 删除失败明确返回 503）。"""
+    if _memory is None:
+        raise HTTPException(503, "记忆服务未就绪")
+    cleared = await _memory.clear_task_state(user_id, conv_id)
+    if not cleared:
+        raise HTTPException(503, "重置任务状态失败，请稍后重试")
+    return {
+        "user_id": user_id,
+        "conv_id": conv_id,
+        "cleared": True,
+    }
 
 
 @app.post("/chat", response_model=ChatResponse)

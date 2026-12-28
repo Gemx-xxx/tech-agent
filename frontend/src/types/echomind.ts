@@ -58,6 +58,29 @@ export interface ChatResumeRequest {
   redirect_agent?: string | null;
 }
 
+export interface SessionTaskState {
+  status: "idle" | "active" | "completed" | string;
+  goal: string;
+  success_criteria: string;
+  hard_constraints: string[];
+  current_step: string;
+  completed_items: string[];
+  todo_items: string[];
+  open_questions: string[];
+  key_artifacts: string[];
+  active_agent: string;
+  turn_count: number;
+  version?: number;
+  updated_at: string;
+}
+
+export interface TaskStateResponse {
+  user_id: string;
+  conv_id: string;
+  found: boolean;
+  task_state: SessionTaskState | null;
+}
+
 export interface ChatResponse {
   conv_id: string;
   request_id: string;
@@ -90,6 +113,7 @@ export interface ChatResponse {
   security_blocked?: boolean;
   security_block_category?: string;
   decomposed_subtasks?: DecomposedSubTask[];
+  task_state?: SessionTaskState | null;
 }
 
 export interface ChatStreamEvent {

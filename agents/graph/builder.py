@@ -202,6 +202,8 @@ def _build_dispatch_payload(
         "raw_material": effective_msg if include_raw_material else "",
         "full_context": state.get("full_context") or state.get("context") or "",
         "context": state.get("context") or "",
+        "task_state": dict(state.get("task_state") or {}),
+        "task_state_text": state.get("task_state_text") or "",
         "history": list(state.get("history") or []),
         "intent": state.get("intent"),
         "intent_group": state.get("intent_group"),

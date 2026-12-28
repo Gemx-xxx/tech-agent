@@ -62,7 +62,8 @@ core/skill_loader.py            动态 Skills 插件热加载引擎
 scripts/test_deepseek_langgraph.py DeepSeek + LangGraph bind_tools & 流式兼容最小验证 Demo
 mcp/knowledge_base.py           Milvus 2.5+ 强 Schema 分层知识库 + Dense/BM25 原生混合检索 (RRF)
 mcp/tool_manager.py             Query Rewrite、LLM Rerank、三态熔断器、超时与 Fallback
-memory/conversation_memory.py   Redis + Milvus 三层记忆（工作记忆 / 原子事实冲突消解情景记忆 / Pydantic 强 Schema 学情画像）
+memory/task_state.py            跨轮结构化任务状态（Context Engineering L2：Pydantic 强 Schema + 防注入守卫 + 乐观锁状态机）
+memory/conversation_memory.py   Redis + Milvus 三层记忆 + 跨轮 TaskState（工作记忆 / 原子事实冲突消解情景记忆 / Pydantic 强 Schema 学情画像）
 memory/reflection_memory.py     Reflexion 跨会话反思经验库（Milvus Partition Key）与 Bad Case JSONL 采集池
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
@@ -113,6 +114,7 @@ python -m pytest -v
 | `POST /chat/resume` | 恢复被 LangGraph `human_approval(interrupt)` 暂停的人工升级审批检查点 |
 | `POST /chat/stream` | SSE 流式输出 LangGraph 各节点执行进度与最终辅导回复 |
 | `GET /graph/mermaid` | 导出当前编译态 LangGraph 状态图的节点清单与 Mermaid 拓扑图 |
+| `GET /task-state/{conv_id}` / `DELETE /task-state/{conv_id}` | 确定性直读或重置会话级跨轮结构化任务状态（Context Engineering L2：目标/硬约束/步骤进度/关键产物） |
 | `POST /feedback` | 提交用户显式点踩/纠偏反馈，自动记录 P0 Bad Case 并支持在线纠正意图模板 |
 | `GET /bad-cases` / `POST /bad-cases/{id}/verify` | 查看 Bad Case 草稿/统计，教研审核确认后一键晋升教训至 Reflexion 经验库 |
 | `GET /reflections` | 查看 Milvus 跨会话 Reflexion 反思经验库中的已验证避坑教训 |

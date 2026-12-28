@@ -788,6 +788,39 @@ export function buildMockChatResponse(
     security_blocked: false,
     security_block_category: "",
     decomposed_subtasks: decomposedSubtasks,
+    task_state:
+      primary === "escalation" || intent === "greeting" || intent === "feedback" || primary === "general"
+        ? null
+        : {
+            status: "active",
+            goal:
+              decomposedSubtasks.length > 1
+                ? `复合任务推进：${message.slice(0, 48)}`
+                : `当前学习目标：${message.slice(0, 48)}`,
+            success_criteria: "完成知识点理解/解题步骤验证并确认可执行后续学习节奏",
+            hard_constraints: [
+              ...(/两周/.test(lower) ? ["学习周期：两周（每天 2 小时上限）"] : []),
+            ],
+            current_step:
+              decomposedSubtasks.length > 1
+                ? `已完成 ${decomposedSubtasks.length} 项专家协同拆解，等待学生确认进入下一步`
+                : `由 ${primary} 推进当前步骤中`,
+            completed_items: decomposedSubtasks.map(
+              (st) => `[${st.agent}] ${st.sub_query}`
+            ),
+            todo_items: [
+              "确认学生对当前步骤是否理解或需调整约束条件",
+              "进入下一轮变式练习与艾宾浩斯复盘巩固",
+            ],
+            open_questions: ["你目前在哪一步感觉最卡壳，或希望调整每天的学习时长吗？"],
+            key_artifacts: tools
+              .filter((t) => t !== "search_knowledge_base")
+              .map((t) => `工具产出：${t}`),
+            active_agent: primary,
+            turn_count: 1,
+            version: 1,
+            updated_at: new Date().toISOString(),
+          },
   };
 
   const trace: ToolTraceRecord = {

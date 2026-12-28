@@ -4,6 +4,7 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  ClipboardList,
   Cpu,
   Database,
   GitBranch,
@@ -31,6 +32,7 @@ import type {
   AgentStat,
   ChatResponse,
   ChatStreamEvent,
+  SessionTaskState,
   ToolTraceRecord,
 } from "../types/echomind";
 
@@ -143,6 +145,10 @@ export function ChatStudioPage({
   const [streamNodes, setStreamNodes] = useState<string[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<string | null>("knowledge_qa");
   const [lastMeta, setLastMeta] = useState<ChatResponse | null>(null);
+  const [taskState, setTaskState] = useState<SessionTaskState | null>(null);
+  const [taskStateExpanded, setTaskStateExpanded] = useState<boolean>(false);
+  const [resettingTaskState, setResettingTaskState] = useState<boolean>(false);
+  const [taskStateError, setTaskStateError] = useState<string | null>(null);
   const [inspectedTrace, setInspectedTrace] = useState<ToolTraceRecord | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
   const [traceError, setTraceError] = useState<string | null>(null);
@@ -185,6 +191,31 @@ export function ChatStudioPage({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length, streamNodes.length]);
+
+  // 切换学生 ID / 会话 / 模式 / 后端地址时同步最新 TaskState，避免残留旧用户状态
+  useEffect(() => {
+    setTaskStateError(null);
+    if (demoMode) {
+      setTaskState(null);
+      return;
+    }
+    const uid = userId.trim() || "student_01";
+    const controller = new AbortController();
+    (async () => {
+      try {
+        const res = await echoMindApi.getTaskState(apiBase, convId, uid, controller.signal);
+        if (!controller.signal.aborted) {
+          setTaskState(res.found && res.task_state?.status !== "idle" ? res.task_state : null);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (!controller.signal.aborted) {
+          setTaskState(null);
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [apiBase, convId, userId, demoMode]);
 
   const stopStream = () => {
     abortControllerRef.current?.abort();
@@ -269,6 +300,12 @@ export function ChatStudioPage({
 
       setConvId(res.conv_id);
       setLastMeta(res);
+      setTaskStateError(null);
+      if (res.task_state && res.task_state.status !== "idle") {
+        setTaskState(res.task_state);
+      } else if (res.task_state === null || res.task_state?.status === "idle") {
+        setTaskState(null);
+      }
       setSelectedAgent(res.primary_agent || res.agent_type);
       setMessages((prev) => [
         ...prev,
@@ -373,6 +410,9 @@ export function ChatStudioPage({
           : `已驳回并重定向至 ${redirectAgent}`,
       }));
       setLastMeta(resumed);
+      if (resumed.task_state && resumed.task_state.status !== "idle") {
+        setTaskState(resumed.task_state);
+      }
       setSelectedAgent(resumed.primary_agent || resumed.agent_type);
       setMessages((prev) => [
         ...prev,
@@ -455,6 +495,30 @@ export function ChatStudioPage({
       setFeedbackError(err instanceof Error ? err.message : "提交反馈失败，请稍后重试");
     } finally {
       setFeedbackSubmittingId(null);
+    }
+  };
+
+  const handleResetTaskState = async () => {
+    if (resettingTaskState) return;
+    setResettingTaskState(true);
+    setTaskStateError(null);
+    try {
+      if (!demoMode) {
+        const res = await echoMindApi.resetTaskState(
+          apiBase,
+          convId,
+          userId.trim() || "student_01"
+        );
+        if (!res.cleared) {
+          throw new Error("后端未能清除 Redis 中的任务状态");
+        }
+      }
+      setTaskState(null);
+      setTaskStateExpanded(false);
+    } catch (err) {
+      setTaskStateError(err instanceof Error ? err.message : "重置任务状态失败，请稍后重试");
+    } finally {
+      setResettingTaskState(false);
     }
   };
 
@@ -739,6 +803,8 @@ export function ChatStudioPage({
               onClick={() => {
                 setConvId(createConvId());
                 setLastMeta(null);
+                setTaskState(null);
+                setTaskStateExpanded(false);
                 setInspectedTrace(null);
                 setStreamNodes([]);
                 setResolvedThreads({});
@@ -775,13 +841,135 @@ export function ChatStudioPage({
         >
           <Brain size={14} color="#c084fc" />
           <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-            LangGraph 全链路
+            四层上下文链路
           </span>
-          <span className="badge badge-rose font-mono">input_guard 防注入</span>
-          <span className="badge badge-cyan font-mono">Redis 画像 Schema 合并</span>
-          <span className="badge badge-violet font-mono">Milvus 记忆冲突消解</span>
-          <span className="badge badge-emerald font-mono">Wave1/2 DAG 拆解 + Reflexion</span>
+          <span className="badge badge-rose font-mono">L1 指令/护栏</span>
+          <span className="badge badge-amber font-mono">L2 跨轮 TaskState</span>
+          <span className="badge badge-cyan font-mono">L3 画像/情景记忆</span>
+          <span className="badge badge-emerald font-mono">L4 RAG/DAG/Reflexion</span>
         </div>
+
+        {/* Layer 2: Cross-Turn Structured Task State Panel */}
+        {taskState &&
+          taskState.status !== "idle" &&
+          (taskState.goal ||
+            taskState.current_step ||
+            taskState.hard_constraints.length > 0 ||
+            taskState.todo_items.length > 0) && (
+          <div
+            className="glass-subcard"
+            style={{
+              padding: "9px 12px",
+              borderColor: "rgba(251,191,36,0.42)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 7,
+              fontSize: 11.8,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <ClipboardList size={14} color="#fbbf24" />
+                <span style={{ fontWeight: 600, color: "#fde68a" }}>
+                  当前任务状态（L2）
+                </span>
+                <span className="badge badge-amber font-mono">
+                  {taskState.status} · 第 {Math.max(1, taskState.turn_count || 1)} 轮
+                </span>
+                {taskState.goal && <span style={{ color: "#eef4ff" }}>{taskState.goal}</span>}
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  onClick={() => setTaskStateExpanded((v) => !v)}
+                >
+                  {taskStateExpanded ? "收起详情" : "展开进度"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: "2px 8px", fontSize: 11, color: "#fda4af" }}
+                  disabled={resettingTaskState}
+                  onClick={handleResetTaskState}
+                  title="清空当前会话的跨轮任务状态（DELETE /task-state/{conv_id}）"
+                >
+                  {resettingTaskState ? "重置中..." : "重置任务"}
+                </button>
+              </div>
+            </div>
+
+            {taskStateError && (
+              <div style={{ fontSize: 11.5, color: "#fda4af" }}>
+                任务状态操作失败：{taskStateError}
+              </div>
+            )}
+
+            {taskState.current_step && (
+              <div style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                <strong style={{ color: "#7dd3fc" }}>当前步骤：</strong>
+                {taskState.current_step}
+              </div>
+            )}
+
+            {taskStateExpanded && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  paddingTop: 6,
+                  borderTop: "1px dashed rgba(251,191,36,0.22)",
+                  fontSize: 11.5,
+                }}
+              >
+                {taskState.hard_constraints.length > 0 && (
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                    <span style={{ color: "#fda4af", fontWeight: 600 }}>硬约束：</span>
+                    {taskState.hard_constraints.map((c, idx) => (
+                      <span key={`hc-${idx}`} className="badge badge-rose">
+                        {c}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {taskState.completed_items.length > 0 && (
+                  <div style={{ color: "#6ee7b7" }}>
+                    <strong>已完成：</strong>
+                    {taskState.completed_items.join("；")}
+                  </div>
+                )}
+                {taskState.todo_items.length > 0 && (
+                  <div style={{ color: "#cbd5e1" }}>
+                    <strong>待办项：</strong>
+                    {taskState.todo_items.join("；")}
+                  </div>
+                )}
+                {taskState.open_questions.length > 0 && (
+                  <div style={{ color: "#fde68a" }}>
+                    <strong>待确认问题：</strong>
+                    {taskState.open_questions.join("；")}
+                  </div>
+                )}
+                {taskState.key_artifacts.length > 0 && (
+                  <div style={{ color: "#a5b4fc" }}>
+                    <strong>关键产物：</strong>
+                    {taskState.key_artifacts.join("；")}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Sample Education Prompts */}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

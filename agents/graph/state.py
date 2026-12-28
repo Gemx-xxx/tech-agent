@@ -50,6 +50,10 @@ class ZhiLuGraphState(TypedDict, total=False):
     message: str
     effective_message: str           # 纠偏场景下融合上一轮主题后的检索/路由文本
 
+    # ── 第二层：跨轮结构化任务状态（Task State，确定性直读，高于 Memory/RAG）───
+    task_state: Dict[str, Any]
+    task_state_text: str
+
     # ── 上下文与记忆 ──────────────────────────────────────────────────────────
     context: str                     # 调用方预填上下文（可选）
     memory_context: str              # memory_read 节点读取的三层学情记忆文本
@@ -148,6 +152,8 @@ class AgentDispatchInput(TypedDict, total=False):
     raw_material: str
     full_context: str
     context: str
+    task_state: Dict[str, Any]
+    task_state_text: str
     history: List[Dict[str, str]]
     intent: Optional[str]
     intent_group: Optional[str]

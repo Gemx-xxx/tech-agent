@@ -164,6 +164,8 @@ class Request:
     user_id:                str
     conv_id:                str
     context:                str = ""
+    task_state:             Dict[str, Any] = field(default_factory=dict)
+    task_state_text:        str = ""
     history:                Optional[List[Dict[str, str]]] = None
     entities:               Dict[str, List[str]] = field(default_factory=dict)
     intent:                 Optional[IntentCategory] = None
@@ -211,6 +213,8 @@ class OrchestratorResult:
     security_block_category: str = ""
     # 复合任务拆解元信息
     decomposed_subtasks:     List[Dict[str, Any]] = field(default_factory=list)
+    # 第二层：跨轮结构化任务状态快照
+    task_state:              Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -637,13 +641,15 @@ class ResponseComposer:
             f"[{response.agent_type.value} Agent 输出]\n{response.content}"
             for response in successful
         )
+        task_state_block = f"\n\n{req.task_state_text}" if getattr(req, "task_state_text", "") else ""
         prompt = (
             "你是「知路教育辅导平台」的 Response Composer，负责将多个专业教育 Agent 的结果融合为一条条理清晰、温暖专业的完整回复。\n"
             "要求：以主 Agent 结论为核心，按「先答疑/解惑 → 再规划/推荐」的自然教学顺序组织内容；"
             "去除重复表述，保留关键公式、启发提示、学习时间表、考纲要点或课程建议；"
+            "融合时须尊重当前任务状态中的合法学习进度与时间约束，严禁违反 L1 系统安全与教学规范；"
             "不要向学生暴露内部 Agent 名称。只输出给学生看的中文回复。\n\n"
             f"主 Agent：{successful[0].agent_type.value}\n"
-            f"学生提问：{req.message}\n"
+            f"学生提问：{req.message}{task_state_block}\n\n"
             f"候选辅导结果：\n{evidence}"
         )
         if self._skill_manager is not None:
@@ -1064,6 +1070,12 @@ class AgentOrchestrator:
             "task_decompose_mode": "",
             "pending_wave_tasks": [],
             "wave_round": 0,
+            "task_state": dict(req.task_state or {}),
+            "task_state_text": req.task_state_text or (
+                __import__("memory.task_state", fromlist=["format_task_state_for_prompt"]).format_task_state_for_prompt(req.task_state)
+                if req.task_state
+                else ""
+            ),
         }
 
     @staticmethod
@@ -1147,6 +1159,7 @@ class AgentOrchestrator:
             security_blocked=bool(state.get("security_blocked", False)),
             security_block_category=str(state.get("security_block_category", "") or ""),
             decomposed_subtasks=list(state.get("subtasks") or []),
+            task_state=dict(state.get("task_state") or {}),
         )
 
     async def run(
