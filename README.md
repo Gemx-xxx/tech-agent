@@ -1,5 +1,7 @@
 # 知路 Agent 教育辅导平台 (`teech-agent`)
 
+[![ZhiLu CI/CD](https://github.com/Gemx-xxx/tech-agent/actions/workflows/ci-cd.yml/badge.svg?branch=integrate_langgraph_orchestration)](https://github.com/Gemx-xxx/tech-agent/actions/workflows/ci-cd.yml)
+
 面向在线教育场景的多 Agent 智能辅导平台，基于 **Python + FastAPI + LangGraph + MCP + Redis + Milvus 2.5+ + Docker + Prometheus + React/Three.js** 构建，围绕**知识点答疑、作业辅导、学习计划、考试咨询、课程推荐**五大核心场景，打通「记忆入口读 → 三路融合意图识别 → Milvus 混合检索分层 RAG → LangGraph 7 大专职 Agent 并行编排 & interrupt 人工审批 → ResponseComposer 融合 → 记忆出口写 → 监控与 LLM-as-Judge 评测」完整工程闭环。
 
 ## 核心架构与技术亮点
@@ -68,7 +70,8 @@ memory/reflection_memory.py     Reflexion 跨会话反思经验库（Milvus Part
 monitor/performance_monitor.py  Prometheus 指标、Z-score 异常检测与路由动态降权
 evaluation/evaluator.py         LLM-as-Judge 自动化评测与内置 120 条教育评测集
 skills/                         6 大教育动态 Skills (SKILL.md)
-frontend/                       React + Vite + Three.js 3D 神经拓扑控制台（全量覆盖 21 个后端接口：SSE 节点流/HITL 审批/Mermaid 拓扑/Bad Case 审核/反思库/基线晋升/Prometheus 指标）
+frontend/                       React + Vite + Three.js 3D 神经拓扑控制台（全量覆盖 23 个后端接口：SSE 节点流/HITL 审批/Mermaid 拓扑/L2 任务状态/Bad Case 审核/反思库/基线晋升/Prometheus 指标）
+.github/workflows/ci-cd.yml     GitHub Actions CI/CD 流水线（Ruff + Pytest + 前端 pnpm 构建 + Docker Buildx 推送 GHCR）
 tests/                          自动化单元测试套件
 ```
 
@@ -103,8 +106,16 @@ pnpm dev
 ### 4. 运行单元测试
 
 ```bash
+pip install -r requirements-dev.txt
 python -m pytest -v
 ```
+
+### 5. CI/CD 自动化流水线（GitHub Actions + GHCR）
+
+仓库已内置 [.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml)，在推送至 `main` / `integrate_langgraph_orchestration`、打 `v*` Tag 或提交 PR 时自动触发：
+1. **Backend CI**：`astral-sh/ruff-action`（高危错误 `E9/F63/F7/F82` 阻断 + 全量 lint 非阻断报告）+ `astral-sh/setup-uv` + 全量 `pytest -v tests/`；
+2. **Frontend CI**：`pnpm/action-setup` + `actions/setup-node` + `pnpm install --frozen-lockfile` + `pnpm run build`（`tsc -b && vite build`）；
+3. **Docker CD（GHCR）**：仅在前两项 CI 全绿后执行；PR 仅做 `Dockerfile` 生产镜像构建校验，Push / Tag 自动推送镜像至 `ghcr.io/gemx-xxx/tech-agent`（使用仓库内置 `GITHUB_TOKEN`，零额外密钥）。
 
 ## 核心接口
 

@@ -1,0 +1,24 @@
+# 知路教育辅导平台 —— Pytest 与 Ruff 统一工程配置
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [
+    ".git",
+    ".venv",
+    "__pycache__",
+    "data",
+    "frontend",
+    "logs",
+    "wiki",
+]
+
+[tool.ruff.lint]
+# CI 阻断级采用 --select E9,F63,F7,F82（语法错误、未定义名称等高危 bug）；
+# 非阻断告警级按此处规则给出全量代码质量建议。
+select = ["E", "F", "W"]
+ignore = ["E501"]
